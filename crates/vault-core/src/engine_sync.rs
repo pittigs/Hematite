@@ -2,7 +2,7 @@
 
 use crate::db::now_unix;
 use crate::fs_utils::{atomic_write, normalize_safe_md_path, path_stem_str};
-use crate::note_sync::{Note, NoteStore};
+use crate::note_sync::{text_hash, Note, NoteStore};
 use crate::{content_hash, read_note, trash, VaultEngine};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -89,15 +89,17 @@ impl VaultEngine {
     ) -> Result<()> {
         let mut note = self.open_note(rel_path, previous.unwrap_or(""))?;
         note.missing = false;
-        let is_clear = note.pending.is_none();
-        if is_clear {
-            note.edit(text)?;
+        if note.pending.is_none() {
+            let chain = note.edit_in_chain(text, self.edit_chains.remove(rel_path))?;
             note.remember();
+            self.save_note(&note, &file_hash(Some(text)), true)?;
+            self.edit_chains.insert(rel_path.to_string(), chain);
+            Ok(())
         } else {
             note.edit_pending(text);
+            // The next sync run compares the file with the other devices.
+            self.save_note(&note, &file_hash(Some(text)), false)
         }
-        // With unexplained changes the next sync run compares the file with the other devices.
-        self.save_note(&note, &file_hash(Some(text)), is_clear)
     }
 
     pub(crate) fn publish_deletion(
@@ -236,6 +238,11 @@ impl VaultEngine {
         if wanted.is_some() {
             note.remember();
         }
+        // Somebody has to publish which version belongs to the text in the file. A device with the
+        // same version may not have written it yet.
+        has_news |= wanted
+            .as_ref()
+            .is_some_and(|text| !remotes.iter().any(|r| r.knows(&text_hash(text))));
         let publish = has_news || is_news(&note, &remotes);
         self.save_note(&note, &file_hash(wanted.as_deref()), publish)
     }

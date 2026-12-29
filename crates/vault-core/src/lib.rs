@@ -63,6 +63,8 @@ pub struct VaultEngine {
     /// Published notes of other devices that were already processed.
     seen_remote_files: HashMap<PathBuf, (SystemTime, u64)>,
     external_edit_grace: i64,
+    /// Only kept in memory, see [`note_sync::Note::edit_in_chain`].
+    edit_chains: HashMap<String, note_sync::EditChain>,
 }
 
 /// The files in the vault are what counts. Problems with `.sync/`, such as a folder locked by the
@@ -134,6 +136,7 @@ impl VaultEngine {
             unreadable_files: stats.unreadable_files,
             seen_remote_files: HashMap::new(),
             external_edit_grace: engine_sync::EXTERNAL_EDIT_GRACE_SECS,
+            edit_chains: HashMap::new(),
         };
         if engine.sync_notes_if_possible() {
             engine.db.sync_vault(&engine.vault_path)?;

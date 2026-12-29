@@ -13,7 +13,9 @@
 use crate::assets::{decode_base64, encode_base64};
 use crate::merge::{merge_texts, text_edits};
 use anyhow::{anyhow, Result};
-use loro::{ChangeMeta, ExportMode, Frontiers, LoroDoc, LoroValue, VersionVector, ID};
+use loro::{
+    ChangeMeta, CommitOptions, ExportMode, Frontiers, LoroDoc, LoroValue, VersionVector, ID,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -93,6 +95,13 @@ pub struct LocalRecord {
 pub struct Settled {
     /// Other devices do not know yet which version belongs to one of the texts.
     pub has_news: bool,
+}
+
+/// Edits of this device that directly follow each other.
+pub struct EditChain {
+    head: Frontiers,
+    writer: u64,
+    label: &'static str,
 }
 
 pub struct Note {
@@ -269,12 +278,40 @@ impl Note {
     /// Makes `text` the current text. The author is derived from the change itself, so devices
     /// which apply the same change to the same version produce the same operation.
     pub fn edit(&mut self, text: &str) -> Result<()> {
+        let author = number_from(&[&self.version_bytes(), text.as_bytes()]);
+        self.edit_as(author, "", text)
+    }
+
+    /// Like [`Self::edit`], but for many edits in a row: only the first one has an author of its
+    /// own, because every author makes the history larger for good. `chain` must not be stored,
+    /// as an author that continues from an older copy of the note would damage the history.
+    pub fn edit_in_chain(&mut self, text: &str, chain: Option<EditChain>) -> Result<EditChain> {
+        let chain = chain.filter(|chain| chain.head == self.doc.oplog_frontiers());
+        let (writer, label) = match chain {
+            Some(chain) => {
+                self.edit_as(chain.writer, chain.label, text)?;
+                (chain.writer, if chain.label == "a" { "b" } else { "a" })
+            }
+            None => {
+                self.edit(text)?;
+                (number_from(&[uuid::Uuid::new_v4().as_bytes()]), "a")
+            }
+        };
+        Ok(EditChain {
+            head: self.doc.oplog_frontiers(),
+            writer,
+            label,
+        })
+    }
+
+    /// Loro joins consecutive edits of one author unless their labels differ, but
+    /// [`Self::rebase_onto`] has to repeat them one by one.
+    fn edit_as(&mut self, author: u64, label: &str, text: &str) -> Result<()> {
         let was_deleted = self.is_deleted();
         let current = self.text();
         if current == text && !was_deleted {
             return Ok(());
         }
-        let author = number_from(&[&self.version_bytes(), text.as_bytes()]);
         self.doc.set_peer_id(author)?;
         let target = self.doc.get_text("text");
         for edit in text_edits(&current, text).iter().rev() {
@@ -288,7 +325,7 @@ impl Note {
         if was_deleted {
             self.doc.get_map("meta").insert("deleted", "")?;
         }
-        self.doc.commit();
+        self.doc.commit_with(CommitOptions::new().commit_msg(label));
         Ok(())
     }
 
@@ -384,7 +421,7 @@ impl Note {
         Ok(true)
     }
 
-    fn knows(&self, hash: &str) -> bool {
+    pub fn knows(&self, hash: &str) -> bool {
         self.recent.iter().any(|known| known.hash == hash)
     }
 
@@ -401,11 +438,12 @@ impl Note {
         changes.sort_by_key(|change| (change.lamport, change.id.peer));
 
         let root_peer = Self::root_peer(&self.root);
-        let mut moved: HashMap<u64, Frontiers> = HashMap::from([(root_peer, start.clone())]);
-        let translate = |moved: &HashMap<u64, Frontiers>, version: &Frontiers| -> Frontiers {
+        // The new version for the last operation of every edit.
+        let mut moved: HashMap<ID, Frontiers> = HashMap::new();
+        let translate = |moved: &HashMap<ID, Frontiers>, version: &Frontiers| -> Frontiers {
             let mut result = Frontiers::default();
             for id in version.iter() {
-                for new in moved.get(&id.peer).unwrap_or(&start).iter() {
+                for new in moved.get(&id).unwrap_or(&start).iter() {
                     result.push(new);
                 }
             }
@@ -434,7 +472,7 @@ impl Note {
             if old.is_deleted() {
                 branch.delete(old.moved_to().as_deref())?;
             }
-            moved.insert(change.id.peer, branch.doc.oplog_frontiers());
+            moved.insert(end, branch.doc.oplog_frontiers());
             target
                 .doc
                 .import(&branch.doc.export(ExportMode::updates(&target.version()))?)?;
@@ -771,6 +809,51 @@ mod tests {
         let b = fork(&base, "eins\nzwei\n");
         assert!(!a.integrate(&b).unwrap());
         assert_eq!(a.text(), "eins\nzwei\n");
+    }
+
+    #[test]
+    fn many_edits_in_a_row_stay_small_and_separate() {
+        let mut note = Note::new("a.md", "").unwrap();
+        let (mut text, mut chain) = (String::new(), None);
+        for i in 0..200 {
+            text.push_str(&format!("w{i} "));
+            // The app loads the note again for every edit.
+            note = Note::from_record(note.to_record().unwrap()).unwrap();
+            chain = Some(note.edit_in_chain(&text, chain).unwrap());
+            note.remember();
+        }
+        assert_eq!(note.version().len(), 2, "authors: first edit and chain");
+
+        // Another device already had one of the texts under a different history.
+        let middle: String = (0..100).map(|i| format!("w{i} ")).collect();
+        let mut theirs = Note::new("a.md", "andere\n").unwrap();
+        theirs.edit(&middle).unwrap();
+        let version = encode_version(&theirs.doc.oplog_frontiers());
+        theirs.edit(&format!("{middle}\nzusatz\n")).unwrap();
+        let mut late = Note::new("a.md", &middle).unwrap();
+        let (mut text, mut chain) = (middle.clone(), None);
+        for i in 100..150 {
+            text.push_str(&format!("w{i} "));
+            chain = Some(late.edit_in_chain(&text, chain).unwrap());
+        }
+        // A device that saw only a part must arrive at the same operations.
+        let mut partial = Note::new("a.md", &middle).unwrap();
+        partial
+            .doc
+            .import(&late.doc.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        partial.edit(&format!("{text}ende ")).unwrap();
+        theirs.recent = vec![KnownText {
+            hash: text_hash(&middle),
+            version,
+        }];
+        late.integrate(&theirs).unwrap();
+        partial.integrate(&theirs).unwrap();
+        partial.integrate(&late).unwrap();
+        for i in 0..150 {
+            assert_eq!(partial.text().matches(&format!("w{i} ")).count(), 1, "w{i}");
+        }
+        assert!(partial.text().contains("zusatz") && partial.text().contains("ende"));
     }
 
     #[test]

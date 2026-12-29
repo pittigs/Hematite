@@ -444,11 +444,14 @@ fn random_session(seed: u64, already_synced: bool) -> (String, Vec<String>, Stri
     (log, words, notes["a.md"].clone())
 }
 
-/// `SYNC_SEEDS=100..200` runs other sessions than the default ones.
-fn seeds() -> std::ops::Range<u64> {
-    let seeds = std::env::var("SYNC_SEEDS").unwrap_or_else(|_| "1..11".to_string());
+/// `SYNC_SEEDS=100..200` runs other sessions than the default ones, which include sessions that
+/// failed before.
+fn seeds() -> Vec<u64> {
+    let Ok(seeds) = std::env::var("SYNC_SEEDS") else {
+        return (1..9).chain([281, 9961, 20371, 51373]).collect();
+    };
     let (first, end) = seeds.split_once("..").expect("SYNC_SEEDS=from..to");
-    first.parse().unwrap()..end.parse().unwrap()
+    (first.parse().unwrap()..end.parse().unwrap()).collect()
 }
 
 #[test]
