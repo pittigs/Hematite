@@ -11,7 +11,7 @@
 //! would duplicate it.
 
 use crate::assets::{decode_base64, encode_base64};
-use crate::merge::{merge_texts, text_edits};
+use crate::merge::{frontmatter_key, frontmatter_len, merge_texts, text_edits};
 use anyhow::{anyhow, Result};
 use loro::{
     ChangeMeta, CommitOptions, ExportMode, Frontiers, LoroDoc, LoroValue, VersionVector, ID,
@@ -369,6 +369,7 @@ impl Note {
     /// Integrates everything another device knows. Returns whether something was new.
     pub fn integrate(&mut self, theirs: &Note) -> Result<bool> {
         let before = self.version();
+        let ours = self.text();
         if theirs.root == self.root {
             self.doc
                 .import(&theirs.doc.export(ExportMode::updates(&before))?)?;
@@ -388,7 +389,6 @@ impl Note {
         } else if !self.knows(&theirs.root) && theirs.root < self.root {
             // Both devices created the note on their own. Everyone continues with the same one of
             // the two and adds the lines that are missing there.
-            let ours = self.text();
             let was_deleted = self.is_deleted();
             self.doc = theirs.doc.fork();
             self.root = theirs.root.clone();
@@ -414,7 +414,7 @@ impl Note {
         known.append(&mut self.recent);
         self.remember_all(known);
         let merged = self.text();
-        let cleaned = remove_contradictions(&merged);
+        let cleaned = remove_contradictions(&merged, [&ours, &theirs.text()]);
         if cleaned != merged && !self.is_deleted() {
             self.edit(&cleaned)?;
         }
@@ -631,48 +631,52 @@ fn encode_version(version: &Frontiers) -> String {
 }
 
 /// Parallel edits can leave two checkboxes in a task or two values for a property. Keeps the last
-/// one. This only deletes text, so several devices may do it at the same time.
-fn remove_contradictions(text: &str) -> String {
+/// one, but leaves everything alone that one of the merged `sides` already contained. This only
+/// deletes text, so several devices may do it at the same time.
+fn remove_contradictions(text: &str, sides: [&str; 2]) -> String {
+    let lines_of =
+        |text: &str| -> Vec<String> { text.split_inclusive('\n').map(str::to_string).collect() };
+    let sides = sides.map(lines_of);
     let is_checkbox = |s: &str| {
         let b = s.as_bytes();
         b.len() >= 3 && b[0] == b'[' && b" xX/-".contains(&b[1]) && b[2] == b']'
     };
-    let mut lines: Vec<String> = text
-        .split_inclusive('\n')
-        .map(|line| {
-            let start = line.len() - line.trim_start().len();
-            let Some(rest) = ["- ", "* ", "+ "]
-                .iter()
-                .find_map(|marker| line[start..].strip_prefix(marker))
-            else {
-                return line.to_string();
-            };
-            let mut kept = rest;
-            while is_checkbox(kept) && is_checkbox(&kept[3..]) {
-                kept = &kept[3..];
-            }
-            format!("{}{}", &line[..start + 2], kept)
-        })
-        .collect();
+    let mut lines = lines_of(text);
+    for line in &mut lines {
+        let start = line.len() - line.trim_start().len();
+        let Some(rest) = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|marker| line[start..].strip_prefix(marker))
+        else {
+            continue;
+        };
+        let mut kept = rest;
+        while is_checkbox(kept) && is_checkbox(&kept[3..]) {
+            kept = &kept[3..];
+        }
+        if kept.len() < rest.len() && !sides.iter().any(|side| side.contains(line)) {
+            *line = format!("{}{}", &line[..start + 2], kept);
+        }
+    }
 
-    if lines.first().is_some_and(|l| l.trim_end() == "---") {
-        if let Some(end) = lines.iter().skip(1).position(|l| l.trim_end() == "---") {
-            let key_of = |line: &str| {
-                let is_top_level = !line.starts_with([' ', '\t', '-', '#']);
-                line.split_once(':')
-                    .filter(|_| is_top_level)
-                    .map(|(key, _)| key.to_string())
-            };
-            let keys: Vec<Option<String>> = lines[1..=end].iter().map(|l| key_of(l)).collect();
-            let mut dropping = false;
-            for (i, key) in keys.iter().enumerate() {
-                if key.is_some() {
-                    dropping = keys[i + 1..].contains(key);
-                }
-                if dropping {
-                    lines[i + 1].clear();
-                }
-            }
+    let keys_of = |lines: &[String]| -> Vec<Option<String>> {
+        lines[..frontmatter_len(lines)]
+            .iter()
+            .map(|line| frontmatter_key(line).map(str::to_string))
+            .collect()
+    };
+    let side_keys = sides.map(|side| keys_of(&side));
+    let keys = keys_of(&lines);
+    let mut dropping = false;
+    for (i, key) in keys.iter().enumerate() {
+        if key.is_some() {
+            let was_repeated = side_keys
+                .iter()
+                .any(|side| side.iter().filter(|k| *k == key).count() > 1);
+            dropping = keys[i + 1..].contains(key) && !was_repeated;
+        }
+        if dropping {
+            lines[i].clear();
         }
     }
     lines.concat()
@@ -799,6 +803,32 @@ mod tests {
         assert!(
             text.ends_with("- [x] t\n") || text.ends_with("- [/] t\n"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn cleaning_up_keeps_text_that_only_looks_repeated() {
+        // Prose below a horizontal rule is no YAML header.
+        let prose = "---\nFazit: a\n\nEin Satz.\nFazit: b\n---\nEnde\n";
+        assert_eq!(remove_contradictions(prose, ["", ""]), prose);
+        // Whatever somebody wrote that way stays.
+        let written = "---\nk: 1\nk: 2\n---\n- [ ][x] t\n";
+        assert_eq!(remove_contradictions(written, [written, ""]), written);
+        assert_eq!(remove_contradictions(written, ["", written]), written);
+        assert_eq!(
+            remove_contradictions(written, ["", ""]),
+            "---\nk: 2\n---\n- [x] t\n"
+        );
+
+        let base = Note::new("a.md", prose).unwrap();
+        let mut a = fork(&base, &prose.replace("Satz", "neuer Satz"));
+        let b = fork(&base, &prose.replace("Ende", "Ende B"));
+        a.integrate(&b).unwrap();
+        assert_eq!(
+            a.text(),
+            prose
+                .replace("Satz", "neuer Satz")
+                .replace("Ende", "Ende B")
         );
     }
 

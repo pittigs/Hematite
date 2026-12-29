@@ -45,16 +45,36 @@ pub fn merge_texts(base: &str, a: &str, b: &str) -> String {
     out
 }
 
-/// Number of lines of the YAML header, not counting its closing line.
-fn frontmatter_len(lines: &[String]) -> usize {
+/// Number of lines of the YAML header, including the lines around it. A note can also just start
+/// with a horizontal rule, so every line has to look like YAML.
+pub(crate) fn frontmatter_len(lines: &[String]) -> usize {
     if lines.first().map(|l| l.trim_end()) != Some("---") {
         return 0;
     }
-    lines
-        .iter()
-        .skip(1)
-        .position(|l| l.trim_end() == "---")
-        .map_or(0, |p| p + 2)
+    let Some(len) = lines.iter().skip(1).position(|l| l.trim_end() == "---") else {
+        return 0;
+    };
+    let is_yaml = |line: &String| {
+        line.starts_with([' ', '\t', '#']) && !line.trim().is_empty()
+            || line.starts_with("- ")
+            || frontmatter_key(line).is_some()
+    };
+    if lines[1..=len].iter().all(is_yaml) {
+        len + 2
+    } else {
+        0
+    }
+}
+
+/// The key of a top-level `key: value` line.
+pub(crate) fn frontmatter_key(line: &str) -> Option<&str> {
+    let (key, value) = line.split_once(':')?;
+    let is_key = key.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        && key
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-. ".contains(c));
+    let is_separated = value.is_empty() || value.starts_with(char::is_whitespace);
+    (is_key && is_separated).then_some(key)
 }
 
 enum Hunk<'a, T> {
