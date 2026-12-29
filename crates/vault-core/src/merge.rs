@@ -1,6 +1,8 @@
 //! Three-way merge of note texts. Works on lines first and on words where both sides changed
 //! the same line. Text added on either side is never dropped.
 
+use std::collections::HashSet;
+
 const MAX_LCS_CELLS: usize = 4_000_000;
 
 /// Merges two edits of `base`. For edits that contradict each other, `b` wins where only one value
@@ -205,15 +207,18 @@ fn merge_conflicting_lines(
 /// Appends `a` and whatever `b` has in addition.
 fn push_union(a: &[String], b: &[String], out: &mut String) {
     out.push_str(&a.concat());
-    let units_of_a = units(a);
+    let units_of_a: HashSet<&[String]> = units(a).into_iter().collect();
     for unit in units(b) {
         // Lines without words, such as empty ones and rules, may well be repeated.
         let has_words = unit.iter().any(|l| l.contains(char::is_alphanumeric));
-        if has_words && units_of_a.contains(&unit) {
+        if has_words && units_of_a.contains(unit) {
             continue;
         }
-        let last_line = out.lines().last().unwrap_or("");
-        if is_table(unit) && last_line.trim_start().starts_with('|') {
+        let follows_table = || {
+            let last_line = out.lines().next_back();
+            last_line.is_some_and(|l| l.trim_start().starts_with('|'))
+        };
+        if is_table(unit) && follows_table() {
             out.push('\n');
         }
         out.push_str(&unit.concat());
@@ -537,6 +542,17 @@ mod tests {
             merge_texts(&old, &format!("{old}| a |\n"), &format!("{old}| b |\n")),
             format!("{old}| a |\n| b |\n")
         );
+    }
+
+    #[test]
+    fn large_independent_notes_are_combined_quickly() {
+        let note =
+            |name: &str| -> String { (0..50_000).map(|i| format!("{name} {i}\n")).collect() };
+        let (a, b) = (note("a"), note("b"));
+        let start = std::time::Instant::now();
+        assert_eq!(merge_texts("", &a, &b), format!("{a}{b}"));
+        // Took over 20 seconds when every line was compared with every other line.
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]
