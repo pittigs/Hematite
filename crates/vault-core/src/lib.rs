@@ -8,6 +8,7 @@ pub mod graph;
 pub mod model;
 pub mod parser;
 pub mod recurrence;
+pub mod rewrite;
 pub mod sync;
 pub mod trash;
 pub mod watcher;
@@ -22,7 +23,9 @@ use crate::canvas::{
 use crate::db::{find_unlinked_word_boundary_match, now_unix, Database};
 use crate::demo::seed_demo_vault;
 use crate::frontmatter::upsert_frontmatter_property;
-use crate::fs_utils::{atomic_write, normalize_safe_md_path, path_stem_str};
+use crate::fs_utils::{
+    atomic_write, normalize_safe_md_path, path_stem_str, resolve_safe_vault_path,
+};
 use crate::graph::{build_graph_snapshot, find_shortest_path};
 use crate::model::{
     BacklinkItem, BenchmarkReport, Block, BlockLookup, CanvasData, DatabaseQuery,
@@ -31,9 +34,10 @@ use crate::model::{
     SyncCompactReport, SyncMergeReport, SyncOperationKind, SyncStatus, TaskStatus, TaskViewItem,
     TrashItem, UnlinkedMention, VaultAnalytics, VaultOverview,
 };
-use crate::parser::{parse_markdown_document, serialize_document_to_markdown};
+use crate::parser::serialize_document_to_markdown;
 use crate::recurrence::build_next_recurring_task_block;
-use crate::sync::CrdtSyncEngine;
+use crate::rewrite::merge_blocks_into_markdown;
+use crate::sync::{load_or_create_device_id, CrdtSyncEngine};
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use rayon::prelude::*;
@@ -41,7 +45,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tempfile::tempdir;
-use walkdir::WalkDir;
 
 /// High-level facade coordinating the Cloud-safe Vault files, the local SQLite turbo-index,
 /// the multi-threaded graph engine, and the append-only CRDT sync log.
@@ -51,6 +54,39 @@ pub struct VaultEngine {
     db: Database,
     sync: CrdtSyncEngine,
     revision: u64,
+    unreadable_files: Vec<String>,
+}
+
+/// Every error about a note that changed on disk in the meantime starts with this word.
+pub const CONFLICT_PREFIX: &str = "KONFLIKT";
+
+fn content_hash(markdown: &str) -> String {
+    blake3::hash(markdown.as_bytes()).to_hex().to_string()
+}
+
+/// Reads an existing note. `None` means the file does not exist; an unreadable file is an error,
+/// so it can never be mistaken for a missing one and overwritten.
+fn read_note(abs: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(abs) {
+        Ok(content) => Ok(Some(content)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(anyhow!(
+            "{} kann nicht gelesen werden: {}",
+            abs.display(),
+            err
+        )),
+    }
+}
+
+fn ensure_unchanged(rel_path: &str, on_disk: &str, expected_hash: &str) -> Result<()> {
+    if expected_hash.is_empty() || content_hash(on_disk) == expected_hash {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "{}: {} wurde außerhalb des Editors geändert.",
+        CONFLICT_PREFIX,
+        rel_path
+    ))
 }
 
 impl VaultEngine {
@@ -61,12 +97,9 @@ impl VaultEngine {
 
         let db_path = cache_db_path.unwrap_or_else(|| default_cache_db_path(&vault_path));
         let mut db = Database::open(&db_path)?;
-        db.sync_vault(&vault_path)?;
+        let stats = db.sync_vault(&vault_path)?;
 
-        let device_id = format!(
-            "node-{}",
-            &blake3::hash(vault_path.to_string_lossy().as_bytes()).to_hex()[..8]
-        );
+        let device_id = load_or_create_device_id(db_path.parent().unwrap_or(Path::new(".")))?;
         let sync = CrdtSyncEngine::open_for_vault(device_id, &vault_path)?;
         sync.ensure_sync_dir(&vault_path)?;
 
@@ -83,6 +116,7 @@ impl VaultEngine {
             db,
             sync,
             revision: 1,
+            unreadable_files: stats.unreadable_files,
         })
     }
 
@@ -118,6 +152,7 @@ impl VaultEngine {
         if stats.files_reindexed > 0 || stats.files_deleted > 0 {
             self.bump_revision();
         }
+        self.unreadable_files = stats.unreadable_files.clone();
         Ok(stats)
     }
 
@@ -142,6 +177,7 @@ impl VaultEngine {
             sync_status,
             revision: self.revision,
             trash_count,
+            unreadable_files: self.unreadable_files.clone(),
         })
     }
 
@@ -159,18 +195,43 @@ impl VaultEngine {
         };
 
         let Some((document, blocks)) = found else {
-            return Ok(None);
+            // The file may exist without being indexed yet.
+            return match normalize_safe_md_path(&self.vault_path, path_or_title) {
+                Ok((rel, abs)) if path_or_title.ends_with(".md") => match read_note(&abs)? {
+                    Some(raw) => self.bundle_from_markdown(&rel, raw).map(Some),
+                    None => Ok(None),
+                },
+                _ => Ok(None),
+            };
         };
 
-        let abs = self.vault_path.join(&document.path);
-        let raw_markdown = fs::read_to_string(&abs)
-            .unwrap_or_else(|_| serialize_document_to_markdown(&document, &blocks));
+        match read_note(&self.vault_path.join(&document.path))? {
+            Some(raw) if content_hash(&raw) != document.blake3_hash => {
+                self.bundle_from_markdown(&document.path, raw).map(Some)
+            }
+            Some(raw_markdown) => Ok(Some(DocumentWithBlocks {
+                document,
+                blocks,
+                raw_markdown,
+            })),
+            None => {
+                let raw_markdown = serialize_document_to_markdown(&document, &blocks);
+                Ok(Some(DocumentWithBlocks {
+                    document,
+                    blocks,
+                    raw_markdown,
+                }))
+            }
+        }
+    }
 
-        Ok(Some(DocumentWithBlocks {
-            document,
-            blocks,
-            raw_markdown,
-        }))
+    fn bundle_from_markdown(&self, rel_path: &str, raw: String) -> Result<DocumentWithBlocks> {
+        let parsed = self.db.parse_for_index(rel_path, &raw, now_unix())?;
+        Ok(DocumentWithBlocks {
+            document: parsed.document,
+            blocks: parsed.blocks.into_iter().map(|pb| pb.block).collect(),
+            raw_markdown: raw,
+        })
     }
 
     pub fn save_markdown_document(
@@ -178,11 +239,27 @@ impl VaultEngine {
         rel_path: &str,
         markdown: &str,
     ) -> Result<DocumentWithBlocks> {
+        self.save_markdown_checked(rel_path, markdown, None)
+    }
+
+    /// Saves a note. With `expected_hash` the save is refused if the file changed since it was loaded.
+    pub fn save_markdown_checked(
+        &mut self,
+        rel_path: &str,
+        markdown: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<DocumentWithBlocks> {
         let (clean_rel, abs) = normalize_safe_md_path(&self.vault_path, rel_path)?;
+        let now = now_unix();
+        if let Some(previous) = read_note(&abs)? {
+            ensure_unchanged(&clean_rel, &previous, expected_hash.unwrap_or(""))?;
+            // Keeps versions written by other programs restorable.
+            self.db
+                .record_snapshot(&clean_rel, &content_hash(&previous), &previous, now)?;
+        }
         atomic_write(&abs, markdown)?;
 
-        let now = now_unix();
-        let parsed = parse_markdown_document(&clean_rel, markdown, now, now);
+        let parsed = self.db.parse_for_index(&clean_rel, markdown, now)?;
         self.db.upsert_single_document(&parsed)?;
         self.db
             .record_snapshot(&clean_rel, &parsed.document.blake3_hash, markdown, now)?;
@@ -208,14 +285,42 @@ impl VaultEngine {
             .ok_or_else(|| anyhow!("Saved document could not be reloaded"))
     }
 
+    /// Saves edited blocks on top of the current file. `document.blake3_hash` names the version the
+    /// blocks are based on; if the file has changed since then, nothing is written.
     pub fn save_document_blocks(
         &mut self,
         rel_path: &str,
         document: Document,
         blocks: Vec<Block>,
     ) -> Result<DocumentWithBlocks> {
-        let markdown = serialize_document_to_markdown(&document, &blocks);
-        self.save_markdown_document(rel_path, &markdown)
+        let (clean_rel, abs) = normalize_safe_md_path(&self.vault_path, rel_path)?;
+        let markdown = match read_note(&abs)? {
+            Some(current) => {
+                ensure_unchanged(&clean_rel, &current, &document.blake3_hash)?;
+                let base = self.db.parse_for_index(&clean_rel, &current, now_unix())?;
+                merge_blocks_into_markdown(&current, &base, &document.frontmatter, &blocks)
+            }
+            None => serialize_document_to_markdown(&document, &blocks),
+        };
+        self.save_markdown_document(&clean_rel, &markdown)
+    }
+
+    /// Creates a new note next to existing ones: `Titel.md`, `Titel 2.md`, `Titel 3.md`, ...
+    pub fn create_unique_document(
+        &mut self,
+        rel_path: &str,
+        markdown: &str,
+    ) -> Result<DocumentWithBlocks> {
+        let (clean_rel, abs) = normalize_safe_md_path(&self.vault_path, rel_path)?;
+        if !abs.exists() {
+            return self.save_markdown_document(&clean_rel, markdown);
+        }
+        let stem = clean_rel.strip_suffix(".md").unwrap_or(&clean_rel);
+        let free = (2usize..)
+            .map(|n| format!("{} {}.md", stem, n))
+            .find(|rel| !self.vault_path.join(rel).exists())
+            .ok_or_else(|| anyhow!("Kein freier Dateiname für {}", clean_rel))?;
+        self.save_markdown_document(&free, markdown)
     }
 
     pub fn create_document(
@@ -225,9 +330,9 @@ impl VaultEngine {
     ) -> Result<DocumentWithBlocks> {
         let (clean_rel, abs) = normalize_safe_md_path(&self.vault_path, rel_path)?;
         if abs.exists() {
-            if let Some(existing) = self.get_document(&clean_rel)? {
-                return Ok(existing);
-            }
+            return self.get_document(&clean_rel)?.ok_or_else(|| {
+                anyhow!("Dokument existiert, ist aber nicht lesbar: {}", clean_rel)
+            });
         }
         let doc_title = title.map(|s| s.to_string()).unwrap_or_else(|| {
             Path::new(&clean_rel)
@@ -344,14 +449,18 @@ impl VaultEngine {
             return Err(anyhow!("Zieldokument existiert bereits: {}", new_clean));
         }
 
-        let old_doc = self.get_document(&old_clean)?;
-        let old_title = old_doc
-            .as_ref()
-            .map(|d| d.document.title.clone())
-            .unwrap_or_else(|| path_stem_str(&old_clean));
+        // Only links that currently point to this note may be rewritten.
+        self.db.sync_vault(&self.vault_path)?;
+        let old_id = self
+            .db
+            .get_document_by_path(&old_clean)?
+            .map(|(doc, _)| doc.id)
+            .ok_or_else(|| anyhow!("Dokument ist nicht lesbar: {}", old_clean))?;
+        let incoming_links = self.db.links_to_document(&old_id)?;
         let old_stem = path_stem_str(&old_clean);
-        let old_no_ext = old_clean.trim_end_matches(".md").to_string();
+        let old_no_ext = old_clean.strip_suffix(".md").unwrap_or(&old_clean);
         let new_stem = path_stem_str(&new_clean);
+        let new_no_ext = new_clean.strip_suffix(".md").unwrap_or(&new_clean);
 
         if let Some(parent) = new_abs.parent() {
             fs::create_dir_all(parent)?;
@@ -364,38 +473,40 @@ impl VaultEngine {
             )
         })?;
 
-        // Update [[Wiki-Links]] in all vault markdown files referencing the old note
-        let mut old_targets = vec![old_title, old_stem, old_no_ext];
-        old_targets.sort();
-        old_targets.dedup();
+        self.db.sync_vault(&self.vault_path)?;
+        let new_id = self
+            .db
+            .get_document_by_path(&new_clean)?
+            .map(|(doc, _)| doc.id);
+        let stem_is_unique = self.db.resolve_link_target(&new_stem)? == new_id;
 
-        for entry in WalkDir::new(&self.vault_path)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                !(e.depth() > 0
-                    && (name.starts_with('.')
-                        || name == "node_modules"
-                        || name == "target"
-                        || name == "dist"))
-            })
-            .flatten()
-        {
-            if entry.file_type().is_file()
-                && entry.path().extension().and_then(|s| s.to_str()) == Some("md")
-            {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    let updated =
-                        rewrite_wiki_links_in_markdown(&content, &old_targets, &new_stem);
-                    if updated != content {
-                        atomic_write(entry.path(), &updated)?;
-                    }
-                }
+        for (source, target_raw) in incoming_links {
+            let source = if source == old_clean {
+                &new_clean
+            } else {
+                &source
+            };
+            let source_abs = self.vault_path.join(source);
+            let Some(content) = read_note(&source_abs)? else {
+                continue;
+            };
+            let new_target = if stem_is_unique && !target_raw.contains('/') {
+                new_stem.as_str()
+            } else {
+                new_no_ext
+            };
+            let old_target = target_raw.trim_end_matches(".md").to_string();
+            let names_old_file = old_target.eq_ignore_ascii_case(&old_stem)
+                || old_target.eq_ignore_ascii_case(old_no_ext);
+            // Links by title or alias stay valid and are left as the user wrote them.
+            if !names_old_file && self.db.resolve_link_target(&target_raw)? == new_id {
+                continue;
+            }
+            let updated = rewrite_wiki_links_in_markdown(&content, &[old_target], new_target);
+            if updated != content {
+                atomic_write(&source_abs, &updated)?;
             }
         }
-
-        self.db.delete_document_by_path(&old_clean)?;
         self.db.sync_vault(&self.vault_path)?;
 
         self.sync.append_op(
@@ -425,6 +536,9 @@ impl VaultEngine {
         let mut found = false;
         for blk in &mut doc_with_blocks.blocks {
             if blk.id == block_id {
+                if blk.has_explicit_id {
+                    return Ok(blk.id.clone());
+                }
                 blk.has_explicit_id = true;
                 target_id = blk.id.clone();
                 found = true;
@@ -468,6 +582,19 @@ impl VaultEngine {
         let mut doc_bundle = self
             .get_document(&lookup.doc_path)?
             .ok_or_else(|| anyhow!("Document not found: {}", lookup.doc_path))?;
+
+        // Implicit block IDs depend on the position, so check that this is still the same task.
+        let is_same_task = doc_bundle.blocks.iter().any(|b| {
+            b.id == block_id && b.task.is_some() && b.raw_content == lookup.block.raw_content
+        });
+        if !is_same_task {
+            self.reindex_vault()?;
+            return Err(anyhow!(
+                "{}: {} wurde inzwischen geändert. Bitte die Aufgabe erneut auswählen.",
+                CONFLICT_PREFIX,
+                lookup.doc_path
+            ));
+        }
 
         let mut spawned_recurrence: Option<(usize, Block)> = None;
         for (idx, blk) in doc_bundle.blocks.iter_mut().enumerate() {
@@ -587,7 +714,9 @@ date: {date}
     }
 
     pub fn simulate_crdt_sync(&mut self) -> Result<SyncMergeReport> {
-        self.sync.simulate_two_device_merge(&self.vault_path)
+        // The demo writes made-up operations, so it must never touch the real vault.
+        let sandbox = tempdir().context("Failed to create temp dir for sync simulation")?;
+        self.sync.simulate_two_device_merge(sandbox.path())
     }
 
     pub fn apply_remote_sync(&mut self) -> Result<SyncApplyReport> {
@@ -654,7 +783,13 @@ date: {date}
     }
 
     pub fn get_vault_analytics(&self) -> Result<VaultAnalytics> {
-        self.db.get_vault_analytics(&self.db_path)
+        let mut analytics = self.db.get_vault_analytics(&self.db_path)?;
+        // Embedded images and other attachments are files, not notes.
+        analytics.broken_links.retain(|link| {
+            !resolve_safe_vault_path(&self.vault_path, &link.target_raw)
+                .is_ok_and(|(_, abs)| abs.is_file())
+        });
+        Ok(analytics)
     }
 
     pub fn optimize_index(&self) -> Result<OptimizeReport> {

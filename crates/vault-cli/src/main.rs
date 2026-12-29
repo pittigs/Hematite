@@ -178,6 +178,8 @@ fn main() -> Result<()> {
 struct SaveMarkdownReq {
     rel_path: String,
     markdown: String,
+    #[serde(default)]
+    expected_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -310,6 +312,17 @@ fn serve_http(vault_path: PathBuf, port: u16, api_token: Option<String>) -> Resu
         let origin_header = get_header_value(&req, "origin");
         let cors_origin = resolve_cors_origin(origin_header.as_deref());
 
+        if let Some(reason) = reject_foreign_request(
+            req.method(),
+            get_header_value(&req, "host").as_deref(),
+            origin_header.as_deref(),
+            get_header_value(&req, "content-type").as_deref(),
+        ) {
+            let body = serde_json::json!({ "error": reason }).to_string();
+            let _ = req.respond(Response::from_string(body).with_status_code(403));
+            continue;
+        }
+
         if req.method() == &Method::Options {
             let mut resp = Response::empty(StatusCode(204));
             add_cors_headers(&mut resp, &cors_origin);
@@ -373,6 +386,30 @@ fn get_header_value(req: &Request, name: &str) -> Option<String> {
         .iter()
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
         .map(|h| h.value.as_str().to_string())
+}
+
+/// Any website can send requests to localhost, and CORS only hides the response from it.
+/// So requests that do not come from a local page are refused before they have an effect.
+fn reject_foreign_request(
+    method: &Method,
+    host: Option<&str>,
+    origin: Option<&str>,
+    content_type: Option<&str>,
+) -> Option<&'static str> {
+    if !host.is_some_and(|h| is_allowed_localhost_origin(&format!("http://{}", h.trim()))) {
+        return Some("Host not allowed");
+    }
+    if origin.is_some_and(|o| !is_allowed_localhost_origin(o.trim())) {
+        return Some("Origin not allowed");
+    }
+    let is_json = content_type.is_some_and(|c| {
+        let mime = c.split(';').next().unwrap_or("").trim();
+        mime.eq_ignore_ascii_case("application/json")
+    });
+    if method == &Method::Post && !is_json {
+        return Some("Content-Type must be application/json");
+    }
+    None
 }
 
 fn is_authorized(auth_header: Option<&str>, expected_token: &str) -> bool {
@@ -511,7 +548,16 @@ fn dispatch_route(
         }
         (Method::Post, "/api/document/save-markdown") => {
             let payload: SaveMarkdownReq = serde_json::from_str(body_str)?;
-            let res = engine.save_markdown_document(&payload.rel_path, &payload.markdown)?;
+            let res = engine.save_markdown_checked(
+                &payload.rel_path,
+                &payload.markdown,
+                payload.expected_hash.as_deref(),
+            )?;
+            Ok(serde_json::to_string(&res)?)
+        }
+        (Method::Post, "/api/document/create-unique") => {
+            let payload: SaveMarkdownReq = serde_json::from_str(body_str)?;
+            let res = engine.create_unique_document(&payload.rel_path, &payload.markdown)?;
             Ok(serde_json::to_string(&res)?)
         }
         (Method::Post, "/api/document/save-blocks") => {
@@ -750,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_requests_from_foreign_pages() {
+        let json = Some("application/json; charset=utf-8");
+        let host = Some("127.0.0.1:3456");
+        let local = Some("http://localhost:1420");
+        let check = reject_foreign_request;
+        assert_eq!(check(&Method::Post, host, local, json), None);
+        assert_eq!(check(&Method::Get, host, None, None), None);
+        assert!(check(&Method::Post, host, Some("https://evil.example"), json).is_some());
+        assert!(check(&Method::Get, host, Some("null"), None).is_some());
+        assert!(check(&Method::Post, host, local, Some("text/plain")).is_some());
+        assert!(check(&Method::Get, Some("evil.example:3456"), None, None).is_some());
+        assert!(check(&Method::Get, None, None, None).is_some());
+    }
+
+    #[test]
     fn cors_origin_validation_restricts_to_localhost() {
         assert_eq!(
             resolve_cors_origin(Some("http://localhost:5173")),
@@ -925,12 +986,12 @@ mod tests {
         )
         .unwrap();
 
-        // Sync simulate, apply, compact
+        // Sync simulate, apply, compact. The simulation runs in a sandbox and leaves no operations.
         dispatch_route(&shared, None, Method::Post, "/api/sync/simulate", "{}").unwrap();
         let apply_json =
             dispatch_route(&shared, None, Method::Post, "/api/sync/apply", "{}").unwrap();
         let apply: serde_json::Value = serde_json::from_str(&apply_json).unwrap();
-        assert_eq!(apply["opsApplied"].as_u64(), Some(2));
+        assert_eq!(apply["opsApplied"].as_u64(), Some(0));
         let compact_json =
             dispatch_route(&shared, None, Method::Post, "/api/sync/compact", "{}").unwrap();
         let compact: serde_json::Value = serde_json::from_str(&compact_json).unwrap();

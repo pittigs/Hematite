@@ -173,7 +173,7 @@ export function SyncBenchmarkModal({
               }`}
             >
               <Cloud className="h-3.5 w-3.5" />
-              Google Drive CRDT Sync
+              Cloud-Sync (Demo)
             </button>
             <button
               onClick={() => setTab("benchmark")}
@@ -204,6 +204,11 @@ export function SyncBenchmarkModal({
 
           {tab === "sync" ? (
             <div className="space-y-4">
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                <strong>Demo:</strong> Der eingebaute Sync überträgt noch keine
+                Notizinhalte zwischen Geräten. Nutze zum Abgleich deiner
+                .md-Dateien den Sync-Client deines Cloud-Anbieters.
+              </div>
               <div className="grid grid-cols-3 gap-3">
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5">
                   <div className="text-[11px] text-zinc-500">Geräte-ID</div>

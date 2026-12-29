@@ -253,6 +253,8 @@ export interface IndexStats {
   totalBlocks: number;
   totalLinks: number;
   totalTasks: number;
+  /** Notes that could not be read, e.g. because they are not UTF-8. */
+  unreadableFiles: string[];
   elapsedMs: number;
 }
 
@@ -269,6 +271,7 @@ export interface VaultOverview {
   syncStatus: SyncStatus;
   revision: number;
   trashCount: number;
+  unreadableFiles: string[];
 }
 
 export interface TrashItem {

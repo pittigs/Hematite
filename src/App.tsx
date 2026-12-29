@@ -46,12 +46,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { isTauriRuntime, vaultApi } from "./api/bridge";
+import { errorMessage, isTauriRuntime, vaultApi } from "./api/bridge";
 import {
   CommandPalette,
   type CommandPaletteAction,
 } from "./components/CommandPalette";
-import { HybridEditor } from "./components/HybridEditor";
+import { type EditorHandle, HybridEditor } from "./components/HybridEditor";
 import type {
   Block,
   DocumentSummary,
@@ -202,6 +202,54 @@ export function App() {
   const navIndexRef = useRef<number>(-1);
   const lastRevisionRef = useRef<number>(0);
 
+  const [dismissedUnreadable, setDismissedUnreadable] = useState("");
+  const editorRef = useRef<EditorHandle | null>(null);
+
+  /** Saves pending edits before the editor loses them. `false` means: stay where you are. */
+  const flushEditor = useCallback(async (): Promise<boolean> => {
+    const editor = editorRef.current;
+    if (!editor || (await editor.flush())) return true;
+    const leave = window.confirm(
+      "Deine letzten Änderungen konnten nicht gespeichert werden. Trotzdem fortfahren und sie verwerfen?",
+    );
+    if (leave) editor.discard();
+    return leave;
+  }, []);
+
+  /** Loads a note and makes sure nothing typed in the meantime gets lost. */
+  const loadAfterFlush = useCallback(
+    async <T,>(load: () => Promise<T>): Promise<T | null> => {
+      for (;;) {
+        if (!(await flushEditor())) return null;
+        const loaded = await load();
+        if (!editorRef.current?.isDirty()) return loaded;
+      }
+    },
+    [flushEditor],
+  );
+
+  const changeView = useCallback(
+    async (view: ActiveView) => {
+      if (await flushEditor()) setActiveView(view);
+    },
+    [flushEditor],
+  );
+  const openQuickCapture = useCallback(async () => {
+    if (await flushEditor()) setQuickCaptureOpen(true);
+  }, [flushEditor]);
+  const openVaultSwitcher = useCallback(async () => {
+    if (await flushEditor()) setVaultSwitcherOpen(true);
+  }, [flushEditor]);
+  const openTrash = useCallback(async () => {
+    if (await flushEditor()) setTrashOpen(true);
+  }, [flushEditor]);
+  const openSyncModal = useCallback(
+    async (tab: "sync" | "benchmark") => {
+      if (await flushEditor()) setModalState({ open: true, tab });
+    },
+    [flushEditor],
+  );
+
   const [backendError, setBackendError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -292,24 +340,25 @@ export function App() {
     async (target: string, options?: { skipHistory?: boolean }) => {
       setActionError(null);
       try {
-        let doc = await vaultApi.getDocument(target);
-        if (!doc) {
+        const doc = await loadAfterFlush(async () => {
+          const found = await vaultApi.getDocument(target);
+          if (found) return found;
           // Obsidian-like UX: clicking an unresolved [[Wiki-Link]] creates the note cleanly
-          doc = await vaultApi.createDocument(target, target);
+          const created = await vaultApi.createDocument(target, target);
           await refreshVault();
-        }
+          return created;
+        });
+        if (!doc) return;
         setActiveDoc(doc);
         setActiveView("editor");
         recordOpenedDocument(doc.document.path, !options?.skipHistory);
       } catch (err) {
         setActionError(
-          err instanceof Error
-            ? err.message
-            : "Dokument konnte nicht geöffnet werden.",
+          errorMessage(err, "Dokument konnte nicht geöffnet werden."),
         );
       }
     },
-    [recordOpenedDocument, refreshVault],
+    [loadAfterFlush, recordOpenedDocument, refreshVault],
   );
 
   const openSplitDocument = useCallback(async (path: string) => {
@@ -320,9 +369,7 @@ export function App() {
       setSplitDoc(doc);
     } catch (err) {
       setActionError(
-        err instanceof Error
-          ? err.message
-          : "Split-Dokument konnte nicht geladen werden.",
+        errorMessage(err, "Split-Dokument konnte nicht geladen werden."),
       );
     } finally {
       setSplitDocLoading(false);
@@ -411,20 +458,19 @@ export function App() {
     async (date?: string) => {
       setActionError(null);
       try {
-        const daily = await vaultApi.openDailyNote(date);
+        const daily = await loadAfterFlush(() => vaultApi.openDailyNote(date));
+        if (!daily) return;
         setActiveDoc(daily);
         setActiveView("editor");
         recordOpenedDocument(daily.document.path, true);
         await refreshVault();
       } catch (err) {
         setActionError(
-          err instanceof Error
-            ? err.message
-            : "Daily Note konnte nicht geöffnet werden.",
+          errorMessage(err, "Daily Note konnte nicht geöffnet werden."),
         );
       }
     },
-    [recordOpenedDocument, refreshVault],
+    [loadAfterFlush, recordOpenedDocument, refreshVault],
   );
 
   const handleOpenRandomNote = useCallback(() => {
@@ -501,7 +547,7 @@ export function App() {
         setPaletteOpen((v) => !v);
       } else if (mod && e.shiftKey && lower === "n") {
         e.preventDefault();
-        setQuickCaptureOpen(true);
+        void openQuickCapture();
       } else if (mod && e.shiftKey && lower === "f") {
         e.preventDefault();
         setIsZenMode((v) => !v);
@@ -518,14 +564,17 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [goBack, goForward]);
+  }, [goBack, goForward, openQuickCapture]);
 
   const handleCreateNote = async () => {
     const name = newNoteName.trim();
     if (!name) return;
     setActionError(null);
     try {
-      const created = await vaultApi.createDocument(name, name);
+      const created = await loadAfterFlush(() =>
+        vaultApi.createDocument(name, name),
+      );
+      if (!created) return;
       setNewNoteName("");
       setCreatingNote(false);
       await refreshVault();
@@ -534,9 +583,7 @@ export function App() {
       recordOpenedDocument(created.document.path, true);
     } catch (err) {
       setActionError(
-        err instanceof Error
-          ? err.message
-          : "Notiz konnte nicht erstellt werden.",
+        errorMessage(err, "Notiz konnte nicht erstellt werden."),
       );
     }
   };
@@ -556,12 +603,10 @@ export function App() {
       setCreatingCanvas(false);
       await refreshVault();
       setActiveCanvasPath(created.path);
-      setActiveView("canvas");
+      await changeView("canvas");
     } catch (err) {
       setActionError(
-        err instanceof Error
-          ? err.message
-          : "Canvas konnte nicht erstellt werden.",
+        errorMessage(err, "Canvas konnte nicht erstellt werden."),
       );
     }
   };
@@ -569,6 +614,8 @@ export function App() {
   const handleDeleteDocument = async (relPath: string) => {
     setActionError(null);
     try {
+      // A late auto-save would create the deleted file again.
+      if (!(await flushEditor())) return;
       await vaultApi.deleteDocument(relPath);
       setPinnedPaths((prev) => prev.filter((p) => p !== relPath));
       setSplitDoc((curr) =>
@@ -582,9 +629,7 @@ export function App() {
       }
     } catch (err) {
       setActionError(
-        err instanceof Error
-          ? err.message
-          : "Notiz konnte nicht gelöscht werden.",
+        errorMessage(err, "Notiz konnte nicht gelöscht werden."),
       );
     }
   };
@@ -608,6 +653,8 @@ export function App() {
     setActiveDoc(renamed);
     setActiveView("editor");
   };
+
+  const unreadableFiles = (overview?.unreadableFiles ?? []).join(", ");
 
   const togglePin = useCallback((docPath: string) => {
     setPinnedPaths((prev) =>
@@ -659,7 +706,7 @@ export function App() {
         label: "Quick Capture (Aufgabe / Notiz erfassen)",
         description: "Schnell in die heutige Daily Note schreiben",
         shortcut: "Ctrl+Shift+N",
-        run: () => setQuickCaptureOpen(true),
+        run: () => void openQuickCapture(),
       },
       {
         id: "random-note",
@@ -690,7 +737,7 @@ export function App() {
         label: "Vault wechseln...",
         description:
           "Anderen Cloud-Safe Vault-Ordner mit eigenem lokalen SQLite-Cache öffnen",
-        run: () => setVaultSwitcherOpen(true),
+        run: () => void openVaultSwitcher(),
       },
       {
         id: "toggle-zen",
@@ -709,7 +756,7 @@ export function App() {
         id: "open-trash",
         label: "Papierkorb öffnen",
         description: "Gelöschte Notizen wiederherstellen oder endgültig löschen",
-        run: () => setTrashOpen(true),
+        run: () => void openTrash(),
       },
       {
         id: "reindex-vault",
@@ -735,6 +782,11 @@ export function App() {
     ],
     [
       cycleSplitMode,
+      changeView,
+      openQuickCapture,
+      openSyncModal,
+      openTrash,
+      openVaultSwitcher,
       cycleTheme,
       handleOpenDaily,
       handleOpenRandomNote,
@@ -838,7 +890,7 @@ export function App() {
                 </kbd>
               </button>
               <button
-                onClick={() => setQuickCaptureOpen(true)}
+                onClick={() => void openQuickCapture()}
                 title="Quick Capture (Ctrl+Shift+N)"
                 className="flex shrink-0 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/70 px-2.5 text-amber-400 transition hover:border-amber-500/40 hover:bg-zinc-900"
               >
@@ -867,7 +919,7 @@ export function App() {
             <nav className="space-y-0.5 px-2.5 pb-3">
               <SidebarNavBtn
                 active={activeView === "editor"}
-                onClick={() => setActiveView("editor")}
+                onClick={() => void changeView("editor")}
                 icon={<FileText className="h-4 w-4" />}
                 label="Notizen & Blöcke"
                 badge={overview?.totalDocuments}
@@ -880,26 +932,26 @@ export function App() {
               />
               <SidebarNavBtn
                 active={activeView === "tasks"}
-                onClick={() => setActiveView("tasks")}
+                onClick={() => void changeView("tasks")}
                 icon={<CheckSquare className="h-4 w-4 text-emerald-400" />}
                 label="Aufgaben & Zeitplan"
                 badge={overview?.openTasks}
               />
               <SidebarNavBtn
                 active={activeView === "database"}
-                onClick={() => setActiveView("database")}
+                onClick={() => void changeView("database")}
                 icon={<Database className="h-4 w-4 text-sky-400" />}
                 label="Datenbank-Views"
               />
               <SidebarNavBtn
                 active={activeView === "graph"}
-                onClick={() => setActiveView("graph")}
+                onClick={() => void changeView("graph")}
                 icon={<Compass className="h-4 w-4 text-indigo-400" />}
                 label="Wissensgraph"
               />
               <SidebarNavBtn
                 active={activeView === "canvas"}
-                onClick={() => setActiveView("canvas")}
+                onClick={() => void changeView("canvas")}
                 icon={<Layers className="h-4 w-4 text-cyan-400" />}
                 label="Infinite Canvas"
               />
@@ -1046,7 +1098,7 @@ export function App() {
                     key={cp}
                     onClick={() => {
                       setActiveCanvasPath(cp);
-                      setActiveView("canvas");
+                      void changeView("canvas");
                     }}
                     className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                       activeView === "canvas" && activeCanvasPath === cp
@@ -1064,7 +1116,7 @@ export function App() {
             {/* Utility, Vault Switcher, Sync & Benchmark Actions */}
             <div className="space-y-1.5 border-t border-zinc-800/80 p-3">
               <button
-                onClick={() => setVaultSwitcherOpen(true)}
+                onClick={() => void openVaultSwitcher()}
                 title={overview?.vaultPath ?? "Vault wechseln"}
                 className="flex w-full items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-indigo-500/40 hover:bg-zinc-900"
               >
@@ -1087,7 +1139,7 @@ export function App() {
                   <span>Analyse</span>
                 </button>
                 <button
-                  onClick={() => setTrashOpen(true)}
+                  onClick={() => void openTrash()}
                   className="flex items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[11px] text-zinc-300 transition hover:border-rose-500/40 hover:bg-zinc-900"
                 >
                   <Trash2 className="h-3.5 w-3.5 text-rose-400" />
@@ -1100,12 +1152,12 @@ export function App() {
                 </button>
               </div>
               <button
-                onClick={() => setModalState({ open: true, tab: "sync" })}
+                onClick={() => void openSyncModal("sync")}
                 className="flex w-full items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-300 transition hover:border-indigo-500/40 hover:bg-zinc-900"
               >
                 <span className="flex items-center gap-2">
                   <Cloud className="h-3.5 w-3.5 text-indigo-400" />
-                  CRDT Cloud Sync
+                  Cloud-Sync (Demo)
                 </span>
                 <span className="flex items-center gap-1 text-[10px] text-emerald-400">
                   <ShieldCheck className="h-3 w-3" />
@@ -1113,7 +1165,7 @@ export function App() {
                 </span>
               </button>
               <button
-                onClick={() => setModalState({ open: true, tab: "benchmark" })}
+                onClick={() => void openSyncModal("benchmark")}
                 className="flex w-full items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-300 transition hover:border-emerald-500/40 hover:bg-zinc-900"
               >
                 <span className="flex items-center gap-2">
@@ -1134,6 +1186,24 @@ export function App() {
             </div>
           )}
 
+          {unreadableFiles && unreadableFiles !== dismissedUnreadable && (
+            <div className="mx-6 mt-4 flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+              <span className="flex min-w-0 items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span className="line-clamp-2">
+                  Nicht lesbar (evtl. kein UTF-8), daher nicht im Index: {unreadableFiles}
+                </span>
+              </span>
+              <button
+                onClick={() => setDismissedUnreadable(unreadableFiles)}
+                aria-label="Hinweis schließen"
+                className="rounded p-0.5 hover:bg-amber-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {actionError && (
             <div className="mx-6 mt-4 flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
               <span className="flex items-center gap-2">
@@ -1150,33 +1220,25 @@ export function App() {
           )}
 
           {!backendError && activeView === "editor" && activeDoc && (
-            splitMode === "off" ? (
-              <HybridEditor
-                docBundle={activeDoc}
-                allDocuments={documents}
-                onSaved={async (updated) => {
-                  setActiveDoc(updated);
-                  setSplitDoc((curr) =>
-                    curr && curr.document.path === updated.document.path
-                      ? updated
-                      : curr,
-                  );
-                  await refreshVault();
-                }}
-                onNavigate={(target) => void openDocument(target)}
-                onDeleteDocument={handleDeleteDocument}
-                onRenameDocument={handleRenameDocument}
-                isZenMode={isZenMode}
-                onToggleZenMode={() => setIsZenMode((v) => !v)}
-              />
-            ) : (
-              <div className="grid h-full min-h-0 grid-cols-1 divide-y divide-zinc-800/80 xl:grid-cols-2 xl:divide-x xl:divide-y-0">
+              /* The editor keeps its place in the tree, so toggling the split view never resets it. */
+              <div
+                className={`grid h-full min-h-0 grid-cols-1 ${
+                  splitMode === "off"
+                    ? ""
+                    : "divide-y divide-zinc-800/80 xl:grid-cols-2 xl:divide-x xl:divide-y-0"
+                }`}
+              >
                 <div className="min-h-0 min-w-0 overflow-hidden">
                   <HybridEditor
+                    editorRef={editorRef}
                     docBundle={activeDoc}
                     allDocuments={documents}
                     onSaved={async (updated) => {
-                      setActiveDoc(updated);
+                      setActiveDoc((curr) =>
+                        curr && curr.document.path !== updated.document.path
+                          ? curr
+                          : updated,
+                      );
                       setSplitDoc((curr) =>
                         curr && curr.document.path === updated.document.path
                           ? updated
@@ -1191,63 +1253,64 @@ export function App() {
                     onToggleZenMode={() => setIsZenMode((v) => !v)}
                   />
                 </div>
-                <div className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-zinc-950">
-                  {splitMode === "doc" ? (
-                    <SplitDocumentPane
-                      documents={documents}
-                      splitDoc={splitDoc}
-                      loading={splitDocLoading}
-                      readerMode={splitReaderMode}
-                      onChangeReaderMode={setSplitReaderMode}
-                      onSelectDocument={(path) => void openSplitDocument(path)}
-                      onOpenInMain={(path) => void openDocument(path)}
-                      onSwitchToGraph={() => setSplitMode("graph")}
-                      onClose={() => setSplitMode("off")}
-                    />
-                  ) : (
-                    <>
-                      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/90 px-3 py-2">
-                        <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-                          <Compass className="h-3.5 w-3.5 text-indigo-400" />
-                          <span>Split-Graph</span>
-                          <span className="hidden truncate text-[11px] text-zinc-500 sm:inline">
-                            • {activeDoc.document.title}
-                          </span>
+                {splitMode !== "off" && (
+                  <div className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-zinc-950">
+                    {splitMode === "doc" ? (
+                      <SplitDocumentPane
+                        documents={documents}
+                        splitDoc={splitDoc}
+                        loading={splitDocLoading}
+                        readerMode={splitReaderMode}
+                        onChangeReaderMode={setSplitReaderMode}
+                        onSelectDocument={(path) => void openSplitDocument(path)}
+                        onOpenInMain={(path) => void openDocument(path)}
+                        onSwitchToGraph={() => setSplitMode("graph")}
+                        onClose={() => setSplitMode("off")}
+                      />
+                    ) : (
+                      <>
+                        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/90 px-3 py-2">
+                          <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                            <Compass className="h-3.5 w-3.5 text-indigo-400" />
+                            <span>Split-Graph</span>
+                            <span className="hidden truncate text-[11px] text-zinc-500 sm:inline">
+                              • {activeDoc.document.title}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={activateSplitDoc}
+                              title="Zur zweiten Notiz wechseln"
+                              className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-indigo-500/40 hover:text-indigo-200"
+                            >
+                              <FileText className="h-3 w-3" />
+                              <span>Notiz</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSplitMode("off")}
+                              title="Split-View schließen"
+                              aria-label="Split-View schließen"
+                              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={activateSplitDoc}
-                            title="Zur zweiten Notiz wechseln"
-                            className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-indigo-500/40 hover:text-indigo-200"
-                          >
-                            <FileText className="h-3 w-3" />
-                            <span>Notiz</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSplitMode("off")}
-                            title="Split-View schließen"
-                            aria-label="Split-View schließen"
-                            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                        <div className="min-h-0 flex-1 overflow-hidden">
+                          <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
+                            <GraphView
+                              onOpenDocument={(p) => void openDocument(p)}
+                              activeDocId={activeDoc?.document.id ?? null}
+                            />
+                          </Suspense>
                         </div>
-                      </div>
-                      <div className="min-h-0 flex-1 overflow-hidden">
-                        <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
-                          <GraphView
-                            onOpenDocument={(p) => void openDocument(p)}
-                            activeDocId={activeDoc?.document.id ?? null}
-                          />
-                        </Suspense>
-                      </div>
-                    </>
-                  )}
-                </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
-            )
           )}
 
           {!backendError && activeView === "editor" && !activeDoc && (
@@ -1273,7 +1336,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setVaultSwitcherOpen(true)}
+                  onClick={() => void openVaultSwitcher()}
                   className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-indigo-500/40"
                 >
                   <FolderSync className="h-3.5 w-3.5 text-indigo-400" />
@@ -1336,7 +1399,7 @@ export function App() {
             </span>
             <button
               type="button"
-              onClick={() => setVaultSwitcherOpen(true)}
+              onClick={() => void openVaultSwitcher()}
               title="Klicken zum Wechseln des Vaults"
               className="hidden min-w-0 items-center gap-1.5 truncate rounded-md px-1.5 py-0.5 text-left transition hover:bg-zinc-900 hover:text-zinc-200 sm:inline-flex"
             >

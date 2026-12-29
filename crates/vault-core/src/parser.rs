@@ -2,7 +2,7 @@ use crate::model::{
     Block, BlockType, Document, ExtractedLink, LinkType, TaskMetadata, TaskStatus,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct ParsedBlock {
@@ -14,6 +14,10 @@ pub struct ParsedBlock {
 pub struct ParsedDocument {
     pub document: Document,
     pub blocks: Vec<ParsedBlock>,
+    /// Byte range of each block inside the parsed Markdown, without the final line break.
+    pub spans: Vec<(usize, usize)>,
+    /// Byte offset where the text after the frontmatter begins.
+    pub body_start: usize,
 }
 
 /// Generates a deterministic document ID from its relative path (unless overridden by frontmatter).
@@ -58,10 +62,27 @@ pub fn parse_markdown_document(
     let mut parent_stack: Vec<(u32, String)> = Vec::new();
 
     let lines: Vec<&str> = body.lines().collect();
+    let mut line_starts: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut line_pos = body_start_offset;
+    for line in body.split_inclusive('\n') {
+        line_starts.push(line_pos);
+        line_pos += line.len();
+    }
+    let span_of = |start: usize, end: usize| {
+        (
+            line_starts[start],
+            line_starts[end - 1] + lines[end - 1].len(),
+        )
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut span_start = 0usize;
     let mut i = 0usize;
     let mut block_idx = 0usize;
 
     while i < lines.len() {
+        if spans.len() < parsed_blocks.len() {
+            spans.push(span_of(span_start, i));
+        }
         let line = lines[i];
         let trimmed = line.trim();
 
@@ -69,12 +90,12 @@ pub fn parse_markdown_document(
             i += 1;
             continue;
         }
+        span_start = i;
 
         // 1. Fenced code block
         let leading_spaces = count_leading_spaces(line);
         let depth = (leading_spaces / 2) as u32;
-        if trimmed.starts_with("```") {
-            let lang = trimmed.trim_start_matches('`').trim();
+        if let Some((fence, lang)) = parse_fence_open(trimmed) {
             let code_lang = if lang.is_empty() {
                 None
             } else {
@@ -82,16 +103,24 @@ pub fn parse_markdown_document(
             };
             i += 1;
             let mut code_lines = Vec::new();
+            let mut explicit_id = None;
             while i < lines.len() {
-                if lines[i].trim().starts_with("```") {
-                    i += 1;
-                    break;
+                if let Some(rest) = strip_fence_close(lines[i].trim(), fence) {
+                    // Older versions wrote the ID behind the closing fence.
+                    explicit_id = parse_standalone_block_id(rest);
+                    if explicit_id.is_some() || rest.is_empty() {
+                        i += 1;
+                        if explicit_id.is_none() && i < lines.len() {
+                            explicit_id = parse_standalone_block_id(lines[i].trim());
+                            i += usize::from(explicit_id.is_some());
+                        }
+                        break;
+                    }
                 }
                 code_lines.push(lines[i]);
                 i += 1;
             }
-            let mut raw = code_lines.join("\n");
-            let explicit_id = extract_trailing_block_id(&mut raw);
+            let raw = code_lines.join("\n");
             let block_id = explicit_id
                 .clone()
                 .unwrap_or_else(|| deterministic_block_id(&doc_id, block_idx));
@@ -194,8 +223,8 @@ pub fn parse_markdown_document(
         if trimmed.starts_with('>') {
             let mut quote_lines = Vec::new();
             while i < lines.len() && lines[i].trim().starts_with('>') {
-                let inner = lines[i].trim().trim_start_matches('>').trim_start();
-                quote_lines.push(inner);
+                let inner = lines[i].trim_start().strip_prefix('>').unwrap_or("");
+                quote_lines.push(inner.strip_prefix(' ').unwrap_or(inner));
                 i += 1;
             }
             let mut raw = quote_lines.join("\n");
@@ -249,7 +278,12 @@ pub fn parse_markdown_document(
                     break;
                 }
                 let next_indent = count_leading_spaces(next);
-                if next_indent > leading_spaces && parse_list_or_task_prefix(next_trim).is_none() && !next_trim.starts_with('#') && !next_trim.starts_with("```") && !next_trim.starts_with('>') {
+                if next_indent > leading_spaces
+                    && parse_list_or_task_prefix(next_trim).is_none()
+                    && !next_trim.starts_with('#')
+                    && parse_fence_open(next_trim).is_none()
+                    && !next_trim.starts_with('>')
+                {
                     item_lines.push(next_trim.to_string());
                     i += 1;
                 } else {
@@ -262,7 +296,10 @@ pub fn parse_markdown_document(
                 .clone()
                 .unwrap_or_else(|| deterministic_block_id(&doc_id, block_idx));
             let parent_block_id = resolve_parent(&mut parent_stack, depth, &block_id);
-            let (properties, tags, links) = extract_inline_semantics(&raw);
+            let (mut properties, tags, links) = extract_inline_semantics(&raw);
+            if is_task {
+                properties.extend(extract_inline_task_properties(&raw));
+            }
             for t in &tags {
                 doc_tags.insert(t.clone());
             }
@@ -305,7 +342,7 @@ pub fn parse_markdown_document(
             let cur = lines[i];
             let cur_trim = cur.trim();
             if cur_trim.is_empty()
-                || cur_trim.starts_with("```")
+                || parse_fence_open(cur_trim).is_some()
                 || is_divider(cur_trim)
                 || parse_heading(cur_trim).is_some()
                 || cur_trim.starts_with('>')
@@ -313,10 +350,11 @@ pub fn parse_markdown_document(
             {
                 break;
             }
-            para_lines.push(cur_trim);
+            // Two trailing spaces are a hard line break and must survive.
+            para_lines.push(cur.trim_start());
             i += 1;
         }
-        let mut raw = para_lines.join("\n");
+        let mut raw = para_lines.join("\n").trim_end().to_string();
         let explicit_id = extract_trailing_block_id(&mut raw);
         let block_id = explicit_id
             .clone()
@@ -349,9 +387,12 @@ pub fn parse_markdown_document(
         block_idx += 1;
     }
 
+    if spans.len() < parsed_blocks.len() {
+        spans.push(span_of(span_start, i));
+    }
     let title = derive_title(rel_path, &frontmatter, &parsed_blocks);
 
-    ParsedDocument {
+    let mut parsed = ParsedDocument {
         document: Document {
             id: doc_id,
             path: rel_path.to_string(),
@@ -363,6 +404,78 @@ pub fn parse_markdown_document(
             updated_at,
         },
         blocks: parsed_blocks,
+        spans,
+        body_start: body_start_offset,
+    };
+    parsed.ensure_unique_block_ids(&HashSet::new());
+    parsed
+}
+
+impl ParsedDocument {
+    /// Gives the document another ID, including all IDs derived from it.
+    pub fn reassign_doc_id(&mut self, doc_id: String) {
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        for (idx, pb) in self.blocks.iter_mut().enumerate() {
+            pb.block.doc_id = doc_id.clone();
+            if !pb.block.has_explicit_id {
+                let id = deterministic_block_id(&doc_id, idx);
+                renamed.insert(std::mem::replace(&mut pb.block.id, id.clone()), id);
+            }
+            if let Some(new) = pb
+                .block
+                .parent_block_id
+                .as_ref()
+                .and_then(|p| renamed.get(p))
+            {
+                pb.block.parent_block_id = Some(new.clone());
+            }
+        }
+        self.document.id = doc_id;
+    }
+
+    /// Makes every block ID unique within the document and different from `taken`.
+    /// The first explicit `^id` wins. A repeated marker is kept as part of the text, so it
+    /// is never lost when the block is written back.
+    pub fn ensure_unique_block_ids(&mut self, taken: &HashSet<String>) {
+        let mut used = taken.clone();
+        let keeps_id: Vec<bool> = self
+            .blocks
+            .iter()
+            .map(|pb| pb.block.has_explicit_id && used.insert(pb.block.id.clone()))
+            .collect();
+        for (idx, _) in keeps_id.iter().enumerate().filter(|(_, keeps)| !**keeps) {
+            let block = &mut self.blocks[idx].block;
+            let old_id = block.id.clone();
+            let mut new_id = if block.has_explicit_id {
+                deterministic_block_id(&block.doc_id, idx)
+            } else {
+                old_id.clone()
+            };
+            let mut attempt = 0usize;
+            while !used.insert(new_id.clone()) {
+                attempt += 1;
+                new_id = deterministic_block_id(&format!("{}#{}", block.doc_id, attempt), idx);
+            }
+            if block.has_explicit_id {
+                if block.block_type != BlockType::CodeBlock {
+                    block.raw_content.push_str(&format!(" ^{}", old_id));
+                }
+                block.has_explicit_id = false;
+            }
+            if new_id == old_id {
+                continue;
+            }
+            block.id = new_id.clone();
+            let depth = block.depth;
+            for child in self.blocks[idx + 1..].iter_mut().map(|pb| &mut pb.block) {
+                if child.depth <= depth {
+                    break;
+                }
+                if child.parent_block_id.as_deref() == Some(old_id.as_str()) {
+                    child.parent_block_id = Some(new_id.clone());
+                }
+            }
+        }
     }
 }
 
@@ -380,65 +493,7 @@ pub fn serialize_document_to_markdown(doc: &Document, blocks: &[Block]) -> Strin
     }
 
     for (idx, block) in blocks.iter().enumerate() {
-        let indent = "  ".repeat(block.depth as usize);
-        let id_suffix = if block.has_explicit_id {
-            format!(" ^{}", block.id)
-        } else {
-            String::new()
-        };
-
-        let rendered = match block.block_type {
-            BlockType::Heading => {
-                let level = block.heading_level.unwrap_or(1).clamp(1, 6) as usize;
-                let hashes = "#".repeat(level);
-                format!("{} {}{}", hashes, block.raw_content.trim(), id_suffix)
-            }
-            BlockType::ListItem => {
-                format_indented_lines(&indent, "- ", &block.raw_content, &id_suffix)
-            }
-            BlockType::TaskItem => {
-                let marker = block
-                    .task
-                    .as_ref()
-                    .map(|t| t.status.to_checkbox_marker())
-                    .unwrap_or("[ ]");
-                let prefix = format!("- {} ", marker);
-                format_indented_lines(&indent, &prefix, &block.raw_content, &id_suffix)
-            }
-            BlockType::CodeBlock => {
-                let lang = block.code_lang.as_deref().unwrap_or("");
-                format!(
-                    "{}```{}\n{}\n{}```{}",
-                    indent, lang, block.raw_content, indent, id_suffix
-                )
-            }
-            BlockType::Quote | BlockType::Callout => {
-                let mut lines: Vec<String> = block
-                    .raw_content
-                    .lines()
-                    .map(|l| format!("{}> {}", indent, l))
-                    .collect();
-                if let Some(last) = lines.last_mut() {
-                    last.push_str(&id_suffix);
-                }
-                lines.join("\n")
-            }
-            BlockType::Divider => format!("{}---", indent),
-            BlockType::Paragraph => {
-                let mut lines: Vec<String> = block
-                    .raw_content
-                    .lines()
-                    .map(|l| format!("{}{}", indent, l))
-                    .collect();
-                if lines.is_empty() {
-                    lines.push(indent.clone());
-                }
-                if let Some(last) = lines.last_mut() {
-                    last.push_str(&id_suffix);
-                }
-                lines.join("\n")
-            }
-        };
+        let rendered = render_block(block, &"  ".repeat(block.depth as usize), "-");
 
         out.push_str(&rendered);
         out.push('\n');
@@ -458,30 +513,83 @@ pub fn serialize_document_to_markdown(doc: &Document, blocks: &[Block]) -> Strin
     out
 }
 
-fn format_indented_lines(indent: &str, prefix: &str, content: &str, id_suffix: &str) -> String {
-    let raw_lines: Vec<&str> = content.lines().collect();
-    if raw_lines.is_empty() {
-        return format!("{}{}{}", indent, prefix, id_suffix);
-    }
-    let mut lines = Vec::with_capacity(raw_lines.len());
-    for (idx, line) in raw_lines.iter().enumerate() {
-        if idx == 0 {
-            lines.push(format!("{}{}{}", indent, prefix, line));
-        } else {
-            lines.push(format!("{}  {}", indent, line));
+/// Renders one block as Markdown without a final line break.
+pub(crate) fn render_block(block: &Block, indent: &str, marker: &str) -> String {
+    let id_suffix = if block.has_explicit_id {
+        format!(" ^{}", block.id)
+    } else {
+        String::new()
+    };
+    let raw = block.raw_content.as_str();
+    match block.block_type {
+        BlockType::Heading => {
+            let level = block.heading_level.unwrap_or(1).clamp(1, 6) as usize;
+            format!("{} {}{}", "#".repeat(level), raw.trim(), id_suffix)
         }
+        BlockType::ListItem => format_list_item(indent, marker, "", raw, &id_suffix),
+        BlockType::TaskItem => {
+            let checkbox = block
+                .task
+                .as_ref()
+                .map(|t| t.status.to_checkbox_marker())
+                .unwrap_or("[ ]");
+            format_list_item(indent, marker, &format!("{} ", checkbox), raw, &id_suffix)
+        }
+        BlockType::CodeBlock => {
+            let longest_run = raw
+                .lines()
+                .map(|l| l.trim_start().bytes().take_while(|&b| b == b'`').count())
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat(longest_run.max(2) + 1);
+            let lang = block.code_lang.as_deref().unwrap_or("");
+            let id_line = if block.has_explicit_id {
+                format!("\n{}^{}", indent, block.id)
+            } else {
+                String::new()
+            };
+            format!("{indent}{fence}{lang}\n{raw}\n{indent}{fence}{id_line}")
+        }
+        BlockType::Quote | BlockType::Callout => {
+            prefix_lines(&format!("{}> ", indent), raw) + &id_suffix
+        }
+        BlockType::Divider => format!("{}---", indent),
+        BlockType::Paragraph => prefix_lines(indent, raw) + &id_suffix,
     }
-    if let Some(last) = lines.last_mut() {
-        last.push_str(id_suffix);
+}
+
+fn prefix_lines(prefix: &str, raw: &str) -> String {
+    raw.split('\n')
+        .map(|l| format!("{}{}", prefix, l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_list_item(
+    indent: &str,
+    marker: &str,
+    checkbox: &str,
+    raw: &str,
+    id_suffix: &str,
+) -> String {
+    let continuation = format!("\n{}{}", indent, " ".repeat(marker.len() + 1));
+    let body = raw.lines().collect::<Vec<_>>().join(&continuation);
+    format!("{}{} {}{}{}", indent, marker, checkbox, body, id_suffix)
+}
+
+/// Text form of a frontmatter value as `upsert_frontmatter_property` expects it.
+pub(crate) fn frontmatter_scalar_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        other => format_yaml_value(other),
     }
-    lines.join("\n")
 }
 
 fn format_yaml_value(val: &Value) -> String {
     match val {
         Value::String(s) => {
             if s.contains(':') || s.contains('#') || s.starts_with('[') {
-                format!("\"{}\"", s.replace('"', "\\\""))
+                crate::frontmatter::quote_yaml(s)
             } else {
                 s.clone()
             }
@@ -582,6 +690,13 @@ fn parse_yaml_inline_value(raw: &str) -> Value {
 }
 
 fn parse_scalar_yaml(raw: &str) -> Value {
+    if let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .filter(|s| s.contains('\\'))
+    {
+        return Value::String(crate::frontmatter::unescape_yaml(inner));
+    }
     let unquoted = raw
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
@@ -626,6 +741,31 @@ fn collect_frontmatter_tags(val: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Recognizes an opening code fence and returns `(fence, language)`.
+pub(crate) fn parse_fence_open(trimmed: &str) -> Option<(&str, &str)> {
+    let ch = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = trimmed.trim_start_matches(ch);
+    let fence = &trimmed[..trimmed.len() - info.len()];
+    // "```code```" on a single line is inline code, not a fence.
+    (fence.len() >= 3 && !(ch == '`' && info.contains('`'))).then(|| (fence, info.trim()))
+}
+
+/// Returns the text after a closing fence that is at least as long as `fence`.
+pub(crate) fn strip_fence_close<'a>(trimmed: &'a str, fence: &str) -> Option<&'a str> {
+    let rest = trimmed.strip_prefix(fence)?;
+    Some(rest.trim_start_matches(fence.chars().next()?).trim())
+}
+
+fn parse_standalone_block_id(text: &str) -> Option<String> {
+    let id = text.strip_prefix('^')?;
+    (!id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| id.to_string())
+}
+
 fn is_divider(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
         return false;
@@ -640,7 +780,7 @@ fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
         return None;
     }
     let rest = &trimmed[hashes..];
-    if rest.starts_with(' ') || rest.starts_with('\t') {
+    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
         Some((hashes as u8, rest.trim_start()))
     } else {
         None
@@ -652,6 +792,7 @@ fn parse_list_or_task_prefix(trimmed: &str) -> Option<(bool, Option<TaskStatus>,
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| matches!(trimmed, "-" | "*" | "+").then_some(""))
         .or_else(|| {
             // Ordered list: `1. `
             let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -668,6 +809,15 @@ fn parse_list_or_task_prefix(trimmed: &str) -> Option<(bool, Option<TaskStatus>,
     }
     if rest == "[ ]" {
         return Some((true, Some(TaskStatus::Todo), ""));
+    }
+    let empty_status = match rest {
+        "[/]" => Some(TaskStatus::Doing),
+        "[x]" | "[X]" => Some(TaskStatus::Done),
+        "[-]" => Some(TaskStatus::Canceled),
+        _ => None,
+    };
+    if empty_status.is_some() {
+        return Some((true, empty_status, ""));
     }
     if let Some(after) = rest.strip_prefix("[/] ") {
         return Some((true, Some(TaskStatus::Doing), after));
@@ -773,8 +923,10 @@ pub fn extract_inline_semantics(
         if bytes[pos] == b'!' && bytes[pos..].starts_with(b"![[") {
             if let Some(end_rel) = raw[pos + 3..].find("]]") {
                 let target_full = &raw[pos + 3..pos + 3 + end_rel];
-                let target = target_full.split('|').next().unwrap_or(target_full).trim();
-                if !target.is_empty() && seen_links.insert((LinkType::Embed.as_str(), target.to_string())) {
+                let target = link_target(target_full);
+                if !target.is_empty()
+                    && seen_links.insert((LinkType::Embed.as_str(), target.to_string()))
+                {
                     links.push(ExtractedLink {
                         target_raw: target.to_string(),
                         link_type: LinkType::Embed,
@@ -786,14 +938,7 @@ pub fn extract_inline_semantics(
         } else if bytes[pos] == b'[' && bytes[pos..].starts_with(b"[[") {
             if let Some(end_rel) = raw[pos + 2..].find("]]") {
                 let target_full = &raw[pos + 2..pos + 2 + end_rel];
-                let target = target_full
-                    .split('|')
-                    .next()
-                    .unwrap_or(target_full)
-                    .split('#')
-                    .next()
-                    .unwrap_or(target_full)
-                    .trim();
+                let target = link_target(target_full);
                 if !target.is_empty()
                     && seen_links.insert((LinkType::WikiLink.as_str(), target.to_string()))
                 {
@@ -867,7 +1012,7 @@ pub fn extract_inline_semantics(
     for val in properties.values() {
         if let Some(start) = val.find("[[") {
             if let Some(end) = val[start + 2..].find("]]") {
-                let target = val[start + 2..start + 2 + end].trim().to_string();
+                let target = link_target(&val[start + 2..start + 2 + end]).to_string();
                 if !target.is_empty()
                     && seen_links.insert((LinkType::PropertyRel.as_str(), target.clone()))
                 {
@@ -881,6 +1026,59 @@ pub fn extract_inline_semantics(
     }
 
     (properties, tag_set.into_iter().collect(), links)
+}
+
+/// Strips alias and heading anchor from the inside of a `[[...]]` link.
+fn link_target(inner: &str) -> &str {
+    let without_alias = inner.split('|').next().unwrap_or(inner);
+    without_alias
+        .split('#')
+        .next()
+        .unwrap_or(without_alias)
+        .trim()
+}
+
+const INLINE_TASK_KEYS: [&str; 7] = [
+    "priority",
+    "scheduled",
+    "scheduled_at",
+    "deadline",
+    "due",
+    "repeat",
+    "recurrence",
+];
+
+/// Finds task properties written inline, e.g. `Milch kaufen priority:: 1 scheduled:: 2026-12-30`.
+fn extract_inline_task_properties(raw: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for line in raw.lines() {
+        let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+        for (sep, _) in line.match_indices("::") {
+            let before = &line[..sep];
+            let key_start = before
+                .rfind(|c: char| c.is_whitespace() || c == '[')
+                .map_or(0, |p| p + 1);
+            let key = &before[key_start..];
+            if INLINE_TASK_KEYS.contains(&key) {
+                hits.push((key_start, sep + 2, key));
+            }
+        }
+        for (n, &(_, value_start, key)) in hits.iter().enumerate() {
+            let value_end = hits.get(n + 1).map_or(line.len(), |h| h.0);
+            let value = &line[value_start..value_end];
+            let value = value.split([']', '#', '[']).next().unwrap_or(value).trim();
+            // Only recurrence rules such as `every 2 weeks` contain spaces.
+            let value = if matches!(key, "repeat" | "recurrence") {
+                value
+            } else {
+                value.split_whitespace().next().unwrap_or("")
+            };
+            if !value.is_empty() {
+                found.push((key.to_string(), value.to_string()));
+            }
+        }
+    }
+    found
 }
 
 fn parse_property_assignment(text: &str) -> Option<(String, String)> {

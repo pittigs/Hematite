@@ -4,7 +4,8 @@ use crate::model::{
     Block, BlockType, DeviceInfo, SyncApplyReport, SyncCompactReport, SyncMergeReport,
     SyncOperationKind, SyncOplogEntry, SyncStatus,
 };
-use crate::parser::{parse_markdown_document, serialize_document_to_markdown};
+use crate::parser::parse_markdown_document;
+use crate::rewrite::merge_blocks_into_markdown;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
@@ -267,7 +268,7 @@ impl CrdtSyncEngine {
                         .with_context(|| format!("Failed to read {}", abs_path.display()))?;
                     let parsed = parse_markdown_document(&clean_rel, &existing_md, now, now);
                     let mut blocks: Vec<Block> =
-                        parsed.blocks.into_iter().map(|pb| pb.block).collect();
+                        parsed.blocks.iter().map(|pb| pb.block.clone()).collect();
 
                     if let Some(blk) = blocks.iter_mut().find(|b| b.id == op.block_id) {
                         let base = base_opt.unwrap_or(&blk.raw_content);
@@ -297,7 +298,12 @@ impl CrdtSyncEngine {
                         });
                     }
 
-                    let updated_md = serialize_document_to_markdown(&parsed.document, &blocks);
+                    let updated_md = merge_blocks_into_markdown(
+                        &existing_md,
+                        &parsed,
+                        &parsed.document.frontmatter,
+                        &blocks,
+                    );
                     atomic_write(&abs_path, updated_md)?;
                 } else {
                     let title = Path::new(&clean_rel)
@@ -568,6 +574,21 @@ impl CrdtSyncEngine {
     }
 }
 
+/// Returns the random ID of this installation, created once in the local cache folder.
+/// It must not live in the vault, because the vault itself is synced between devices.
+pub fn load_or_create_device_id(local_dir: &Path) -> Result<String> {
+    let path = local_dir.join("device-id");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let id = raw.trim();
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Ok(id.to_string());
+        }
+    }
+    let id = format!("node-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    atomic_write(&path, &id)?;
+    Ok(id)
+}
+
 fn default_display_name(device_id: &str) -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -632,9 +653,9 @@ pub fn merge_concurrent_text(base: &str, edit_a: &str, edit_b: &str) -> String {
         return edit_a.to_string();
     }
 
-    let base_words: Vec<&str> = base.split_whitespace().collect();
-    let a_words: Vec<&str> = edit_a.split_whitespace().collect();
-    let b_words: Vec<&str> = edit_b.split_whitespace().collect();
+    let base_words = merge_tokens(base);
+    let a_words = merge_tokens(edit_a);
+    let b_words = merge_tokens(edit_b);
 
     // Compute LCS matches between base and edit_a / edit_b
     let lcs_a = lcs_indices(&base_words, &a_words);
@@ -684,7 +705,39 @@ pub fn merge_concurrent_text(base: &str, edit_a: &str, edit_b: &str) -> String {
         &mut out,
     );
 
-    out.join(" ")
+    let mut merged = String::new();
+    for token in &out {
+        let at_line_edge =
+            token.starts_with('\n') || merged.is_empty() || merged.ends_with(['\n', ' ']);
+        if !at_line_edge {
+            merged.push(' ');
+        }
+        merged.push_str(token);
+    }
+    merged
+}
+
+/// Splits text into words. Line breaks (with the following indentation) are tokens of their own.
+fn merge_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if word_len > 0 {
+            tokens.push(&rest[..word_len]);
+            pos += word_len;
+            continue;
+        }
+        let space_len = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        if let Some(newline) = rest[..space_len].find('\n') {
+            tokens.push(&rest[newline..space_len]);
+        }
+        pos += space_len;
+    }
+    tokens
 }
 
 fn emit_merged_gap(base: &[&str], a: &[&str], b: &[&str], out: &mut Vec<String>) {
@@ -700,7 +753,7 @@ fn emit_merged_gap(base: &[&str], a: &[&str], b: &[&str], out: &mut Vec<String>)
             out.push((*w).to_string());
         }
         for w in b {
-            if !a.contains(w) && !base.contains(w) {
+            if w.starts_with('\n') || (!a.contains(w) && !base.contains(w)) {
                 out.push((*w).to_string());
             }
         }
