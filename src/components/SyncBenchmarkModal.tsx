@@ -173,7 +173,7 @@ export function SyncBenchmarkModal({
               }`}
             >
               <Cloud className="h-3.5 w-3.5" />
-              Cloud-Sync (Demo)
+              Cloud-Sync
             </button>
             <button
               onClick={() => setTab("benchmark")}
@@ -204,10 +204,12 @@ export function SyncBenchmarkModal({
 
           {tab === "sync" ? (
             <div className="space-y-4">
-              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
-                <strong>Demo:</strong> Der eingebaute Sync überträgt noch keine
-                Notizinhalte zwischen Geräten. Nutze zum Abgleich deiner
-                .md-Dateien den Sync-Client deines Cloud-Anbieters.
+              <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-xs text-sky-200">
+                Lege den Vault in einen Ordner, den Google Drive, Dropbox oder
+                Syncthing auf alle Geräte überträgt – samt Unterordner{" "}
+                <code>.sync</code>. Gleichzeitige Änderungen an einer Notiz
+                werden dann automatisch zusammengeführt. Whiteboards und Bilder
+                überträgt nur der Cloud-Client, ohne Zusammenführung.
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5">
@@ -285,11 +287,12 @@ export function SyncBenchmarkModal({
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 text-xs font-semibold text-sky-200">
                       <DownloadCloud className="h-4 w-4" />
-                      Remote-Änderungen einspielen
+                      Jetzt abgleichen
                     </div>
                     <p className="text-[11px] text-zinc-300">
-                      Scannt fremde <code>.oplog</code>-Dateien und wendet alle
-                      neuen CRDT-Operationen lokal an.
+                      Übernimmt neue Notizstände anderer Geräte aus{" "}
+                      <code>.sync/notes</code>. Das geschieht auch automatisch,
+                      sobald sie im Ordner ankommen.
                     </p>
                   </div>
                   <button
@@ -298,7 +301,7 @@ export function SyncBenchmarkModal({
                     className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
                   >
                     <DownloadCloud className="h-3.5 w-3.5" />
-                    {loadingApply ? "Wird angewendet..." : "Remote Ops anwenden"}
+                    {loadingApply ? "Wird abgeglichen..." : "Abgleichen"}
                   </button>
                 </div>
 
@@ -331,26 +334,26 @@ export function SyncBenchmarkModal({
                   <div className="flex items-center justify-between text-sky-300">
                     <span className="flex items-center gap-1.5 font-semibold">
                       <CheckCircle2 className="h-4 w-4" />
-                      Remote Ops angewendet ({applyReport.elapsedUs} µs)
+                      Abgleich abgeschlossen ({applyReport.elapsedUs} µs)
                     </span>
                     <span className="font-mono text-[11px]">
-                      {applyReport.opsApplied} / {applyReport.opsScanned} Ops
+                      {applyReport.opsApplied} / {applyReport.opsScanned} Stände
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-2 pt-1">
                     <MetricCard
-                      label="Gescannte Ops"
+                      label="Geprüfte Stände"
                       value={applyReport.opsScanned.toLocaleString("de-DE")}
-                      sub="Remote-Oplogs"
+                      sub="Von anderen Geräten"
                     />
                     <MetricCard
-                      label="Angewendete Ops"
+                      label="Übernommene Stände"
                       value={applyReport.opsApplied.toLocaleString("de-DE")}
                       sub="Neu eingespielt"
                       accent="indigo"
                     />
                     <MetricCard
-                      label="Aktualisierte Docs"
+                      label="Geänderte Notizen"
                       value={applyReport.docsUpdated.length.toLocaleString(
                         "de-DE",
                       )}
@@ -426,14 +429,11 @@ export function SyncBenchmarkModal({
                 <div className="space-y-1 pr-4">
                   <div className="flex items-center gap-2 text-sm font-semibold text-indigo-200">
                     <GitMerge className="h-4 w-4" />
-                    2-Geräte Offline-Edit Simulation
+                    Demo: zwei Geräte bearbeiten denselben Absatz
                   </div>
                   <p className="text-xs text-zinc-300">
-                    Simuliert, wie <code>laptop-a</code> und{" "}
-                    <code>desktop-b</code> gleichzeitig offline denselben Absatz
-                    bearbeiten, getrennte <code>.oplog</code>-Dateien in Google
-                    Drive ablegen und Rust beide Änderungen ohne Konfliktkopie
-                    zusammenführt.
+                    Zeigt an einem Beispieltext, wie gleichzeitige Änderungen
+                    zusammengeführt werden. Deine Notizen bleiben unberührt.
                   </p>
                 </div>
                 <button

@@ -57,7 +57,7 @@ flowchart TD
     subgraph Cloud["Google Drive / Dropbox / Syncthing (Cloud-Sync-Ordner)"]
         MD["Lesbare .md Dateien\n(Dokumente + Block-IDs)"]
         CANVAS["JSON Canvas Dateien\n(.canvas)"]
-        SYNC[".sync/ CRDT Oplog\n(append-only .loro Chunks pro Gerät)"]
+        SYNC[".sync/notes/ CRDT-Stände\n(eigene Dateien pro Gerät)"]
     end
 
     subgraph RustCore["Rust Core Engine (Tauri Backend)"]
@@ -92,9 +92,10 @@ flowchart TD
 - **Block-Repräsentation in Markdown:**
   - Jeder Absatz, jede Überschrift, jeder Listenpunkt und jeder Code-Block bildet intern einen Block.
   - Um Blöcke über Gerätenamen, Dateiumbenennungen und Verschiebungen hinweg stabil referenzierbar zu halten (`((block-id))`), nutzt das System dezente Block-Marker (z. B. `^a1b2c3d4` am Zeilenende wie in Obsidian oder ein unsichtbarer HTML-Kommentar `<!-- id: 0193... -->`), idealerweise **lazy** oder kompakt via Base62-UUIDv7, ergänzt durch das Sidecar-CRDT-Mapping.
-- **`.sync/` Ordner (CRDT-Oplog mit `loro`):**
-  - Jedes Gerät schreibt Änderungen als kleine, unveränderliche (`append-only`) Snapshot- und Delta-Dateien: `.sync/<device_id>_<seq>.loro`.
-  - **Null Konflikt-Risiko in Google Drive:** Da bestehende `.loro`-Dateien niemals von einem anderen Gerät überschrieben werden, erzeugt Google Drive **keine** Konfliktkopien mehr. Selbst bei gleichzeitiger Offline-Bearbeitung auf PC und Laptop führt `loro` beim nächsten Sync beide Änderungsstränge mathematisch sauber und deterministisch zusammen und schreibt das gemergte Ergebnis sauber zurück in die `.md`-Datei.
+- **`.sync/` Ordner (CRDT-Stände mit `loro`):**
+  - Jedes Gerät veröffentlicht den Text jeder bearbeiteten Notiz samt Änderungsverlauf in einer eigenen Datei: `.sync/notes/<device_id>/<hash(pfad)>.json`.
+  - Die `.md`-Datei eines anderen Geräts kann vor dessen CRDT-Stand eintreffen. Eine unerklärte Änderung wartet deshalb bis zu zwei Minuten auf den passenden Stand, bevor sie als Änderung eines anderen Programms gilt. Sonst käme derselbe Text doppelt an.
+  - **Null Konflikt-Risiko in Google Drive:** Da diese Dateien niemals von einem anderen Gerät überschrieben werden, erzeugt Google Drive dort **keine** Konfliktkopien. Selbst bei gleichzeitiger Offline-Bearbeitung auf PC und Laptop führt `loro` beim nächsten Sync beide Änderungsstränge mathematisch sauber und deterministisch zusammen und schreibt das gemergte Ergebnis sauber zurück in die `.md`-Datei.
 
 ### Schicht 2: Der lokale SQLite-Turbo-Index (außerhalb von Google Drive)
 - Liegt im lokalen System-Cache (z. B. `~/.local/share/<app-name>/vaults/<vault-id>/index.sqlite`).
@@ -299,7 +300,7 @@ CREATE TABLE canvas_edges (
   - **Infinite Whiteboard (`.canvas`):** Offenes JSON-Canvas-Format (kompatibel zur Idee von Obsidian Canvas), auf dem Textkarten, echte Live-Notizen und einzelne eingebettete Blöcke frei positioniert und mit Pfeilen verbunden werden können.
 
 ### 5.5 Konfliktfreier Sync & Optionale P2P-Erweiterung
-- **Stufe 1 (Sofort verfügbar):** Datei-basierter Sync via Google Drive / Dropbox / Syncthing über das oben beschriebene `.sync/*.loro` Append-Only-Modell.
+- **Stufe 1 (Sofort verfügbar):** Datei-basierter Sync via Google Drive / Dropbox / Syncthing über die oben beschriebenen Dateien in `.sync/notes/`.
 - **Stufe 2 (Nahtloses Upgrade):** Da der State ohnehin als **Loro CRDT** vorliegt, lässt sich später das Rust-Crate **`iroh`** (QUIC-basiertes P2P-Netzwerk mit NAT-Traversal) einklinken. Damit synchronisieren zwei geöffnete Geräte sogar **in Echtzeit (Live-Kollaboration)** direkt miteinander – komplett ohne Cloud-Wartezeit.
 
 ---
@@ -348,7 +349,7 @@ CREATE TABLE canvas_edges (
 ### Phase 5: Visueller Graph, Infinite Canvas & Cloud-CRDT-Sync
 - Rust-seitige Force-Directed-Layout-Engine (`petgraph` + `rayon`) + WebGL-Graph-View (Global & Lokal).
 - Infinite Whiteboard (`.canvas`) mit Drag & Drop von Notizen und einzelnen Blöcken.
-- Härtung des Google-Drive-Syncs über `.sync/*.loro` CRDT-Logs (inkl. Konflikt-Simulationstest mit parallelen Offline-Edits zweier Geräte).
+- Härtung des Google-Drive-Syncs über CRDT-Stände in `.sync/notes/` (inkl. Konflikt-Simulationstest mit parallelen Offline-Edits zweier Geräte).
 
 ---
 

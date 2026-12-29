@@ -608,6 +608,18 @@ fn load_devices_registry(sync_dir: &Path) -> BTreeMap<String, DeviceInfo> {
             }
         }
     }
+    for entry in fs::read_dir(sync_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("device_") || !name.ends_with(".json") {
+            continue;
+        }
+        let info = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DeviceInfo>(&raw).ok());
+        if let Some(info) = info {
+            map.insert(info.device_id.clone(), info);
+        }
+    }
     map
 }
 
@@ -634,9 +646,11 @@ fn upsert_device_record(
             last_seen_ts,
             op_count: exact_op_count.unwrap_or(1),
         });
-    let list: Vec<DeviceInfo> = map.into_values().collect();
-    let json = serde_json::to_string_pretty(&list)?;
-    atomic_write(&sync_dir.join("devices.json"), json)?;
+    // One file per device: a shared one would cause conflict copies in the cloud folder.
+    if let Some(info) = map.get(device_id) {
+        let json = serde_json::to_string_pretty(info)?;
+        atomic_write(&sync_dir.join(format!("device_{}.json", device_id)), json)?;
+    }
     Ok(())
 }
 
@@ -889,7 +903,7 @@ mod tests {
         assert!(dev_ids.contains(&"local-dev"));
         assert!(dev_ids.contains(&"laptop-a"));
         assert!(dev_ids.contains(&"desktop-b"));
-        assert!(dir.path().join(".sync/devices.json").exists());
+        assert!(dir.path().join(".sync/device_local-dev.json").exists());
 
         // Apply remote ops -> merges both edits into target doc and persists .applied_local-dev.json
         let apply1 = engine.apply_remote_ops(dir.path()).unwrap();
