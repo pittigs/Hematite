@@ -2,10 +2,13 @@ pub mod assets;
 pub mod canvas;
 pub mod db;
 pub mod demo;
+pub mod engine_sync;
 pub mod frontmatter;
 pub mod fs_utils;
 pub mod graph;
+pub mod merge;
 pub mod model;
+pub mod note_sync;
 pub mod parser;
 pub mod recurrence;
 pub mod rewrite;
@@ -41,8 +44,10 @@ use crate::sync::{load_or_create_device_id, CrdtSyncEngine};
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::time::Instant;
 use tempfile::tempdir;
 
@@ -55,6 +60,19 @@ pub struct VaultEngine {
     sync: CrdtSyncEngine,
     revision: u64,
     unreadable_files: Vec<String>,
+    /// Published notes of other devices that were already processed.
+    seen_remote_files: HashMap<PathBuf, (SystemTime, u64)>,
+    external_edit_grace: i64,
+    /// Only kept in memory, see [`note_sync::Note::edit_in_chain`].
+    edit_chains: HashMap<String, note_sync::EditChain>,
+}
+
+/// The files in the vault are what counts. Problems with `.sync/`, such as a folder locked by the
+/// cloud client, must not make a finished local change look failed.
+fn log_sync_error<T>(result: Result<T>) {
+    if let Err(err) = result {
+        eprintln!("Sync fehlgeschlagen: {err:#}");
+    }
 }
 
 /// Every error about a note that changed on disk in the meantime starts with this word.
@@ -101,7 +119,6 @@ impl VaultEngine {
 
         let device_id = load_or_create_device_id(db_path.parent().unwrap_or(Path::new(".")))?;
         let sync = CrdtSyncEngine::open_for_vault(device_id, &vault_path)?;
-        sync.ensure_sync_dir(&vault_path)?;
 
         // Index any existing canvas files into SQLite
         for canvas_rel in list_canvas_files(&vault_path)? {
@@ -110,14 +127,21 @@ impl VaultEngine {
             }
         }
 
-        Ok(Self {
+        let mut engine = Self {
             vault_path,
             db_path,
             db,
             sync,
             revision: 1,
             unreadable_files: stats.unreadable_files,
-        })
+            seen_remote_files: HashMap::new(),
+            external_edit_grace: engine_sync::EXTERNAL_EDIT_GRACE_SECS,
+            edit_chains: HashMap::new(),
+        };
+        if engine.sync_notes_if_possible() {
+            engine.db.sync_vault(&engine.vault_path)?;
+        }
+        Ok(engine)
     }
 
     pub fn vault_path(&self) -> &Path {
@@ -143,7 +167,13 @@ impl VaultEngine {
     }
 
     pub fn reindex_vault(&mut self) -> Result<IndexStats> {
-        let stats = self.db.sync_vault(&self.vault_path)?;
+        let mut stats = self.db.sync_vault(&self.vault_path)?;
+        if self.sync_notes_if_possible() {
+            let first = stats;
+            stats = self.db.sync_vault(&self.vault_path)?;
+            stats.files_reindexed += first.files_reindexed;
+            stats.files_deleted += first.files_deleted;
+        }
         for canvas_rel in list_canvas_files(&self.vault_path)? {
             if let Ok(c) = load_canvas(&self.vault_path, &canvas_rel) {
                 let _ = self.db.sync_canvas_index(&c);
@@ -251,20 +281,22 @@ impl VaultEngine {
     ) -> Result<DocumentWithBlocks> {
         let (clean_rel, abs) = normalize_safe_md_path(&self.vault_path, rel_path)?;
         let now = now_unix();
-        if let Some(previous) = read_note(&abs)? {
-            ensure_unchanged(&clean_rel, &previous, expected_hash.unwrap_or(""))?;
+        let previous = read_note(&abs)?;
+        if let Some(previous) = &previous {
+            ensure_unchanged(&clean_rel, previous, expected_hash.unwrap_or(""))?;
             // Keeps versions written by other programs restorable.
             self.db
-                .record_snapshot(&clean_rel, &content_hash(&previous), &previous, now)?;
+                .record_snapshot(&clean_rel, &content_hash(previous), previous, now)?;
         }
         atomic_write(&abs, markdown)?;
+        log_sync_error(self.publish_edit(&clean_rel, previous.as_deref(), markdown));
 
         let parsed = self.db.parse_for_index(&clean_rel, markdown, now)?;
         self.db.upsert_single_document(&parsed)?;
         self.db
             .record_snapshot(&clean_rel, &parsed.document.blake3_hash, markdown, now)?;
 
-        self.sync.append_op(
+        let logged = self.sync.append_op(
             &self.vault_path,
             &clean_rel,
             parsed
@@ -277,7 +309,8 @@ impl VaultEngine {
                 "blake3": parsed.document.blake3_hash,
                 "blockCount": parsed.blocks.len(),
             }),
-        )?;
+        );
+        log_sync_error(logged);
 
         self.bump_revision();
 
@@ -355,16 +388,21 @@ impl VaultEngine {
             .map(|(doc, _)| doc.title)
             .unwrap_or_else(|| path_stem_str(&clean_rel));
 
+        let previous = read_note(&abs).ok().flatten();
         trash::move_to_trash(&self.vault_path, &clean_rel, &abs, &title)?;
+        if let Some(previous) = previous {
+            log_sync_error(self.publish_deletion(&clean_rel, &previous, None));
+        }
 
         self.db.delete_document_by_path(&clean_rel)?;
-        self.sync.append_op(
+        let logged = self.sync.append_op(
             &self.vault_path,
             &clean_rel,
             "doc",
             SyncOperationKind::DeleteBlock,
             serde_json::json!({ "deleted": true }),
-        )?;
+        );
+        log_sync_error(logged);
         self.bump_revision();
         Ok(())
     }
@@ -473,6 +511,10 @@ impl VaultEngine {
             )
         })?;
 
+        if let Some(content) = read_note(&new_abs)? {
+            log_sync_error(self.publish_edit(&new_clean, None, &content));
+            log_sync_error(self.publish_deletion(&old_clean, &content, Some(&new_clean)));
+        }
         self.db.sync_vault(&self.vault_path)?;
         let new_id = self
             .db
@@ -505,11 +547,12 @@ impl VaultEngine {
             let updated = rewrite_wiki_links_in_markdown(&content, &[old_target], new_target);
             if updated != content {
                 atomic_write(&source_abs, &updated)?;
+                log_sync_error(self.publish_edit(source, Some(&content), &updated));
             }
         }
         self.db.sync_vault(&self.vault_path)?;
 
-        self.sync.append_op(
+        let logged = self.sync.append_op(
             &self.vault_path,
             &new_clean,
             "doc",
@@ -518,7 +561,8 @@ impl VaultEngine {
                 "renamedFrom": old_clean,
                 "renamedTo": new_clean,
             }),
-        )?;
+        );
+        log_sync_error(logged);
 
         self.bump_revision();
 
@@ -720,13 +764,18 @@ date: {date}
     }
 
     pub fn apply_remote_sync(&mut self) -> Result<SyncApplyReport> {
-        let report = self.sync.apply_remote_ops(&self.vault_path)?;
-        if report.ops_applied > 0 {
-            let prev_rev = self.revision;
+        let mut report = self.sync.apply_remote_ops(&self.vault_path)?;
+        self.db.sync_vault(&self.vault_path)?;
+        self.seen_remote_files.clear();
+        let notes = self.sync_notes()?;
+        report.ops_scanned += notes.versions_scanned;
+        report.ops_applied += notes.versions_applied;
+        report.docs_updated.extend(notes.changed);
+        report.docs_updated.sort();
+        report.docs_updated.dedup();
+        if !report.docs_updated.is_empty() {
             self.reindex_vault()?;
-            if self.revision == prev_rev {
-                self.bump_revision();
-            }
+            self.bump_revision();
         }
         Ok(report)
     }

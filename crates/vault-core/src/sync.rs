@@ -37,7 +37,7 @@ impl CrdtSyncEngine {
         let mut own_op_count = 0usize;
         let mut own_last_ts = now_unix();
 
-        if sync_dir.exists() {
+        if sync_dir.is_dir() {
             let prefix = format!("{}_", device_id);
             for entry in fs::read_dir(&sync_dir)? {
                 let entry = entry?;
@@ -72,8 +72,13 @@ impl CrdtSyncEngine {
             device_id: device_id.clone(),
             next_seq: max_seq + 1,
         };
-        engine.ensure_sync_dir(vault_path)?;
-        upsert_device_record(&sync_dir, &device_id, own_last_ts, Some(own_op_count))?;
+        // The vault stays usable while its sync folder is not writable.
+        let registered = engine.ensure_sync_dir(vault_path).and_then(|_| {
+            upsert_device_record(&sync_dir, &device_id, own_last_ts, Some(own_op_count))
+        });
+        if let Err(err) = registered {
+            eprintln!("Sync-Ordner nicht beschreibbar: {err:#}");
+        }
 
         Ok(engine)
     }
@@ -131,7 +136,7 @@ impl CrdtSyncEngine {
         let mut last_sync_ts = 0i64;
         let mut observed_devices: BTreeMap<String, (usize, i64)> = BTreeMap::new();
 
-        if sync_dir.exists() {
+        if sync_dir.is_dir() {
             for entry in fs::read_dir(&sync_dir)? {
                 let entry = entry?;
                 let path = entry.path();
@@ -608,6 +613,18 @@ fn load_devices_registry(sync_dir: &Path) -> BTreeMap<String, DeviceInfo> {
             }
         }
     }
+    for entry in fs::read_dir(sync_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("device_") || !name.ends_with(".json") {
+            continue;
+        }
+        let info = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DeviceInfo>(&raw).ok());
+        if let Some(info) = info {
+            map.insert(info.device_id.clone(), info);
+        }
+    }
     map
 }
 
@@ -634,9 +651,11 @@ fn upsert_device_record(
             last_seen_ts,
             op_count: exact_op_count.unwrap_or(1),
         });
-    let list: Vec<DeviceInfo> = map.into_values().collect();
-    let json = serde_json::to_string_pretty(&list)?;
-    atomic_write(&sync_dir.join("devices.json"), json)?;
+    // One file per device: a shared one would cause conflict copies in the cloud folder.
+    if let Some(info) = map.get(device_id) {
+        let json = serde_json::to_string_pretty(info)?;
+        atomic_write(&sync_dir.join(format!("device_{}.json", device_id)), json)?;
+    }
     Ok(())
 }
 
@@ -889,7 +908,7 @@ mod tests {
         assert!(dev_ids.contains(&"local-dev"));
         assert!(dev_ids.contains(&"laptop-a"));
         assert!(dev_ids.contains(&"desktop-b"));
-        assert!(dir.path().join(".sync/devices.json").exists());
+        assert!(dir.path().join(".sync/device_local-dev.json").exists());
 
         // Apply remote ops -> merges both edits into target doc and persists .applied_local-dev.json
         let apply1 = engine.apply_remote_ops(dir.path()).unwrap();

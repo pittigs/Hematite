@@ -1,3 +1,4 @@
+use crate::engine_sync::EXTERNAL_EDIT_GRACE_SECS;
 use anyhow::{Context, Result};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::fs;
@@ -9,6 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
+/// The note sync waits before it accepts changes from other programs, so it needs another run even
+/// if no file changes any more.
+const FOLLOW_UP: Duration = Duration::from_secs(EXTERNAL_EDIT_GRACE_SECS as u64 + 5);
 
 /// Live debounced filesystem watcher for a vault directory.
 /// Automatically stops its background debounce thread when dropped.
@@ -30,6 +34,14 @@ impl VaultWatcher {
     pub fn start_boxed(
         vault_path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<Self> {
+        Self::start_with_follow_up(vault_path, on_change, FOLLOW_UP)
+    }
+
+    fn start_with_follow_up(
+        vault_path: &Path,
+        on_change: Box<dyn Fn() + Send + 'static>,
+        follow_up: Duration,
     ) -> Result<Self> {
         let canonical_root = fs::canonicalize(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
         let (tx, rx) = mpsc::channel::<()>();
@@ -60,6 +72,7 @@ impl VaultWatcher {
             .name("oxidevault-watcher".to_string())
             .spawn(move || {
                 let mut pending_since: Option<Instant> = None;
+                let mut follow_up_at = Some(Instant::now() + follow_up);
 
                 loop {
                     if stop_for_worker.load(Ordering::SeqCst) {
@@ -72,6 +85,7 @@ impl VaultWatcher {
                             pending_since = None;
                             if !stop_for_worker.load(Ordering::SeqCst) {
                                 on_change();
+                                follow_up_at = Some(Instant::now() + follow_up);
                             }
                             continue;
                         }
@@ -87,19 +101,30 @@ impl VaultWatcher {
                                 pending_since = None;
                                 if !stop_for_worker.load(Ordering::SeqCst) {
                                     on_change();
+                                    follow_up_at = Some(Instant::now() + follow_up);
                                 }
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
                     } else {
-                        match rx.recv() {
+                        let event = match follow_up_at {
+                            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                        };
+                        match event {
                             Ok(()) => {
                                 if stop_for_worker.load(Ordering::SeqCst) {
                                     break;
                                 }
                                 pending_since = Some(Instant::now());
                             }
-                            Err(_) => break,
+                            Err(RecvTimeoutError::Timeout) => {
+                                follow_up_at = None;
+                                if !stop_for_worker.load(Ordering::SeqCst) {
+                                    on_change();
+                                }
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 }
@@ -143,6 +168,10 @@ fn should_notify_event(vault_root: &Path, event: &Event) -> bool {
 /// `~` suffix, `.tmp` suffix).
 pub fn is_ignored_path(vault_root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(vault_root).unwrap_or(path);
+    // Notes published by other devices have to be noticed.
+    if let Ok(note) = rel.strip_prefix(".sync/notes") {
+        return note.extension().and_then(|e| e.to_str()) != Some("json");
+    }
     for comp in rel.components() {
         if let Component::Normal(os_str) = comp {
             let name = os_str.to_string_lossy();
@@ -169,6 +198,20 @@ pub fn is_ignored_path(vault_root: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_once_more_when_everything_is_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _watcher = VaultWatcher::start_with_follow_up(
+            dir.path(),
+            Box::new(move || drop(tx.send(()))),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
+    }
     use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir;
 
@@ -185,6 +228,9 @@ mod tests {
         assert!(is_ignored_path(root, &root.join("note.md~")));
         assert!(is_ignored_path(root, &root.join("note.md.tmp")));
 
+        assert!(is_ignored_path(root, &root.join(".sync/notes/dev/.tmpAb12")));
+
+        assert!(!is_ignored_path(root, &root.join(".sync/notes/dev/abc.json")));
         assert!(!is_ignored_path(root, &root.join("Note.md")));
         assert!(!is_ignored_path(root, &root.join("daily/2026-11-23.md")));
         assert!(!is_ignored_path(root, &root.join("canvas/board.canvas")));

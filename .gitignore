@@ -5,3 +5,7 @@ dist/
 tsconfig.tsbuildinfo
 graphify-out/.graphify_*
 graphify-out/cache/
+
+# Local sync state of the demo vault
+demo-vault/.sync/device_*.json
+demo-vault/.sync/notes/

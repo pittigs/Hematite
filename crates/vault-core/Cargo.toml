@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+loro = "1.21.4"
 notify.workspace = true
 petgraph.workspace = true
 rayon.workspace = true

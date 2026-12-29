@@ -1,4 +1,5 @@
 use crate::fs_utils::path_stem_str;
+use crate::note_sync::{LocalRecord, Note};
 use crate::model::{
     BacklinkItem, Block, BlockLookup, BlockType, BrokenLinkInfo, CanvasData, DatabaseQuery,
     DatabaseQueryResult, DatabaseRow, Document, DocumentSnapshot, DocumentSummary, HubDocInfo,
@@ -171,6 +172,14 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_snapshots_path_time ON doc_snapshots(doc_path, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS synced_notes (
+                doc_path TEXT PRIMARY KEY,
+                note_json TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                missing INTEGER NOT NULL,
+                pending INTEGER NOT NULL
+            );
             ",
         )?;
         if version < Self::INDEX_VERSION {
@@ -1324,6 +1333,62 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn load_synced_note(&self, doc_path: &str) -> Result<Option<Note>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT note_json FROM synced_notes WHERE doc_path = ?1",
+                params![doc_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| Note::from_local(serde_json::from_str::<LocalRecord>(&j)?))
+            .transpose()
+    }
+
+    /// `file_hash` is the hash the file has if nobody changes it outside the app.
+    /// With `retry` the next sync run looks at the note again.
+    pub fn save_synced_note(&self, note: &Note, file_hash: &str, retry: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO synced_notes (doc_path, note_json, file_hash, missing, pending)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                note.doc_path,
+                serde_json::to_string(&note.to_local()?)?,
+                file_hash,
+                note.missing,
+                retry || note.pending.is_some() || note.unrelated_since.is_some()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The hash last passed to [`Self::save_synced_note`].
+    pub fn synced_file_hash(&self, doc_path: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT file_hash FROM synced_notes WHERE doc_path = ?1",
+                params![doc_path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Synced notes whose file differs from the last synced version or has unexplained changes.
+    pub fn synced_notes_changed_on_disk(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.doc_path FROM synced_notes n
+             LEFT JOIN documents d ON d.path = n.doc_path
+             WHERE n.pending = 1
+                OR (d.path IS NULL AND n.missing = 0 AND n.file_hash <> '')
+                OR (d.path IS NOT NULL AND (n.missing = 1 OR d.blake3_hash <> n.file_hash))
+             ORDER BY n.doc_path",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn list_snapshots(&self, doc_path: &str) -> Result<Vec<DocumentSnapshot>> {
