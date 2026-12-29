@@ -3,8 +3,10 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -16,7 +18,7 @@ import {
   Indent, ListTree, Maximize2, Minimize2, Outdent, Pencil, PenLine, Plus,
   Redo2, Save, Search, Tag, Trash2, Undo2, X, ZoomIn,
 } from "lucide-react";
-import { vaultApi } from "../api/bridge";
+import { errorMessage, isConflict, vaultApi } from "../api/bridge";
 import type {
   BacklinkItem, Block, BlockLookup, BlockType, DocumentSummary,
   DocumentWithBlocks, SearchResult,
@@ -31,7 +33,7 @@ import { AssetImagePreview, PreviewBlock, TransclusionCard } from "./editor/Prev
 import {
   type AutocompleteMenuState, type BlockRefCandidate, type HoverDocPreview,
   MAX_HISTORY, type PendingFocus, type SlashOption,
-  applyInlineInsertion, autoResizeTextarea, buildBlockRefCandidates,
+  adoptSavedBlocks, applyInlineInsertion, assignExplicitId, autoResizeTextarea, buildBlockRefCandidates,
   buildHoverPreviewFromDoc, buildNextTaskPatch, buildSlashOptionPatch,
   cloneBlocks, computeFindMatches, computeFocusRange,
   computeVisibleBlockIndices, computeZoomState, createNewBlock,
@@ -42,7 +44,16 @@ import {
   serializeBlocksToCleanMarkdown, slugifyFilename, triggerFileDownload,
 } from "./editor/editorHelpers";
 
+export interface EditorHandle {
+  /** Saves all pending edits. Resolves to `false` if they could not be written. */
+  flush: () => Promise<boolean>;
+  isDirty: () => boolean;
+  /** Gives up pending edits. */
+  discard: () => void;
+}
+
 interface HybridEditorProps {
+  editorRef?: Ref<EditorHandle>;
   docBundle: DocumentWithBlocks;
   allDocuments: DocumentSummary[];
   onSaved: (updated: DocumentWithBlocks) => Promise<void>;
@@ -54,7 +65,7 @@ interface HybridEditorProps {
 }
 
 export function HybridEditor({
-  docBundle, allDocuments, onSaved, onNavigate,
+  editorRef, docBundle, allDocuments, onSaved, onNavigate,
   onDeleteDocument, onRenameDocument, isZenMode, onToggleZenMode,
 }: HybridEditorProps) {
   const [mode, setMode] = useState<"hybrid" | "preview" | "raw">("hybrid");
@@ -65,6 +76,7 @@ export function HybridEditor({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [autoSave, setAutoSave] = useState(true);
+  const [conflict, setConflict] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -73,6 +85,45 @@ export function HybridEditor({
   const blocksRef = useRef<Block[]>(docBundle.blocks);
   blocksRef.current = blocks;
   const lastEditMetaRef = useRef<{ blockId: string; ts: number } | null>(null);
+
+  // Current values for async code. Saves must never work with values from an old render.
+  const documentRef = useRef(docBundle.document);
+  const rawRef = useRef(docBundle.rawMarkdown);
+  const frontmatterRef = useRef(docBundle.document.frontmatter);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const dirtyRef = useRef(false);
+  const dirtySinceRef = useRef(0);
+  const editVersionRef = useRef(0);
+  const savePromiseRef = useRef<Promise<boolean> | null>(null);
+  const ownBundleRef = useRef<DocumentWithBlocks | null>(null);
+
+  const markDirty = useCallback(() => {
+    editVersionRef.current += 1;
+    if (!dirtyRef.current) dirtySinceRef.current = Date.now();
+    dirtyRef.current = true;
+    setDirty(true);
+  }, []);
+  const markClean = useCallback(() => {
+    dirtyRef.current = false;
+    setDirty(false);
+  }, []);
+  const showRaw = useCallback((next: string) => {
+    rawRef.current = next;
+    setRawMarkdown(next);
+  }, []);
+  const editRaw = useCallback((next: string) => {
+    showRaw(next);
+    markDirty();
+  }, [markDirty, showRaw]);
+  const showBlocks = useCallback((next: Block[]) => {
+    blocksRef.current = next;
+    setBlocks(next);
+  }, []);
+  const showFrontmatter = useCallback((next: Record<string, unknown>) => {
+    frontmatterRef.current = next;
+    setFrontmatter(next);
+  }, []);
   const lastDocIdRef = useRef<string>(docBundle.document.id);
 
   const [menu, setMenu] = useState<AutocompleteMenuState | null>(null);
@@ -126,13 +177,18 @@ export function HybridEditor({
 
   // Sync local state whenever active document changes
   useEffect(() => {
+    void loadBacklinks(docBundle.document.id);
+    // Result of our own save: the editor already shows it, possibly with newer edits.
+    if (docBundle === ownBundleRef.current) return;
     const isNewDocument = lastDocIdRef.current !== docBundle.document.id;
     lastDocIdRef.current = docBundle.document.id;
-    setBlocks(docBundle.blocks);
-    blocksRef.current = docBundle.blocks;
-    setRawMarkdown(docBundle.rawMarkdown);
-    setFrontmatter(docBundle.document.frontmatter);
-    setDirty(false);
+    documentRef.current = docBundle.document;
+    editVersionRef.current += 1;
+    showBlocks(docBundle.blocks);
+    showRaw(docBundle.rawMarkdown);
+    showFrontmatter(docBundle.document.frontmatter);
+    markClean();
+    setConflict(false);
     setEditorError(null);
     setMenu(null);
     setMenuIndex(0);
@@ -152,8 +208,7 @@ export function HybridEditor({
         curr && docBundle.blocks.some((b) => b.id === curr) ? curr : null,
       );
     }
-    void loadBacklinks(docBundle.document.id);
-  }, [docBundle, loadBacklinks]);
+  }, [docBundle, loadBacklinks, markClean, showBlocks, showFrontmatter, showRaw]);
 
   // Auto-resize all visible block textareas on render/updates
   useLayoutEffect(() => {
@@ -233,63 +288,152 @@ export function HybridEditor({
           ? { blockId: options.coalesceBlockId, ts: now }
           : null;
       }
-      blocksRef.current = nextBlocks;
-      setBlocks(nextBlocks);
-      setDirty(true);
+      showBlocks(nextBlocks);
+      markDirty();
     },
-    [],
+    [markDirty, showBlocks],
   );
 
   const handleUndo = useCallback(() => {
-    setUndoStack((prevUndo) => {
-      if (prevUndo.length === 0) return prevUndo;
-      const previousState = prevUndo[prevUndo.length - 1];
-      const currentSnapshot = cloneBlocks(blocksRef.current);
-      setRedoStack((prevRedo) => [...prevRedo.slice(-(MAX_HISTORY - 1)), currentSnapshot]);
-      blocksRef.current = previousState;
-      setBlocks(previousState);
-      setDirty(true);
-      lastEditMetaRef.current = null;
-      setMenu(null);
-      return prevUndo.slice(0, -1);
-    });
-  }, []);
+    const previousState = undoStack[undoStack.length - 1];
+    if (!previousState) return;
+    const currentSnapshot = cloneBlocks(blocksRef.current);
+    setRedoStack((stack) => [...stack.slice(-(MAX_HISTORY - 1)), currentSnapshot]);
+    setUndoStack(undoStack.slice(0, -1));
+    showBlocks(previousState);
+    markDirty();
+    lastEditMetaRef.current = null;
+    setMenu(null);
+  }, [markDirty, showBlocks, undoStack]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((prevRedo) => {
-      if (prevRedo.length === 0) return prevRedo;
-      const nextState = prevRedo[prevRedo.length - 1];
-      const currentSnapshot = cloneBlocks(blocksRef.current);
-      setUndoStack((prevUndo) => [...prevUndo.slice(-(MAX_HISTORY - 1)), currentSnapshot]);
-      blocksRef.current = nextState;
-      setBlocks(nextState);
-      setDirty(true);
-      lastEditMetaRef.current = null;
-      setMenu(null);
-      return prevRedo.slice(0, -1);
-    });
-  }, []);
+    const nextState = redoStack[redoStack.length - 1];
+    if (!nextState) return;
+    const currentSnapshot = cloneBlocks(blocksRef.current);
+    setUndoStack((stack) => [...stack.slice(-(MAX_HISTORY - 1)), currentSnapshot]);
+    setRedoStack(redoStack.slice(0, -1));
+    showBlocks(nextState);
+    markDirty();
+    lastEditMetaRef.current = null;
+    setMenu(null);
+  }, [markDirty, redoStack, showBlocks]);
 
-  const handleSave = useCallback(async () => {
+  const saveOnce = useCallback(async (): Promise<boolean> => {
+    const version = editVersionRef.current;
+    const base = documentRef.current;
+    const isRaw = modeRef.current === "raw";
+    const sentBlocks = blocksRef.current;
     setSaving(true);
-    setEditorError(null);
     try {
-      const updated =
-        mode === "raw"
-          ? await vaultApi.saveMarkdownDocument(docBundle.document.path, rawMarkdown)
-          : await vaultApi.saveDocumentBlocks(
-              docBundle.document.path,
-              { ...docBundle.document, frontmatter },
-              blocksRef.current,
-            );
-      setDirty(false);
-      await onSaved(updated);
+      const updated = isRaw
+        ? await vaultApi.saveMarkdownDocument(base.path, rawRef.current, base.blake3Hash)
+        : await vaultApi.saveDocumentBlocks(
+            base.path,
+            { ...base, frontmatter: frontmatterRef.current },
+            sentBlocks,
+          );
+      // Another note was loaded in the meantime; its state must not be touched.
+      if (documentRef.current !== base) return true;
+
+      const hasNewerEdits = editVersionRef.current !== version;
+      documentRef.current = updated.document;
+      lastDocIdRef.current = updated.document.id;
+      ownBundleRef.current = updated;
+      if (isRaw) {
+        showBlocks(updated.blocks);
+        setUndoStack([]);
+        setRedoStack([]);
+      } else {
+        const focused = Object.entries(blockRefs.current).find(
+          ([, el]) => el !== null && el === document.activeElement,
+        );
+        showBlocks(
+          adoptSavedBlocks(blocksRef.current, sentBlocks, updated.blocks, focused?.[0] ?? null),
+        );
+      }
+      if (!hasNewerEdits) {
+        if (!isRaw) showRaw(updated.rawMarkdown);
+        showFrontmatter(updated.document.frontmatter);
+        markClean();
+      }
+      setEditorError(null);
+      setConflict(false);
+      void onSaved(updated);
+      return true;
     } catch (err) {
-      setEditorError(err instanceof Error ? err.message : "Speichern fehlgeschlagen.");
+      if (isConflict(err)) setConflict(true);
+      else setEditorError(errorMessage(err, "Speichern fehlgeschlagen."));
+      return false;
     } finally {
       setSaving(false);
     }
-  }, [docBundle.document, frontmatter, mode, onSaved, rawMarkdown]);
+  }, [markClean, onSaved, showBlocks, showFrontmatter, showRaw]);
+
+  // Saves run one after another, because each one builds on the file version of the last.
+  const handleSave = useCallback((): Promise<boolean> => {
+    if (!savePromiseRef.current) {
+      savePromiseRef.current = saveOnce().finally(() => { savePromiseRef.current = null; });
+    }
+    return savePromiseRef.current;
+  }, [saveOnce]);
+
+  const flush = useCallback(async (): Promise<boolean> => {
+    while (dirtyRef.current || savePromiseRef.current) {
+      if (!(await handleSave())) return false;
+    }
+    return true;
+  }, [handleSave]);
+
+  useImperativeHandle(
+    editorRef,
+    () => ({ flush, isDirty: () => dirtyRef.current, discard: markClean }),
+    [flush, markClean],
+  );
+
+  const switchMode = useCallback(async (next: "hybrid" | "preview" | "raw") => {
+    // Blocks and raw text are only converted into each other by saving.
+    if ((modeRef.current === "raw") !== (next === "raw") && !(await flush())) return;
+    setMode(next);
+  }, [flush]);
+
+  // Show changes made by other programs, or ask if there are unsaved edits.
+  const checkForExternalChange = useCallback(async () => {
+    const base = documentRef.current;
+    const fresh = await vaultApi.getDocument(base.path).catch(() => null);
+    if (
+      !fresh || savePromiseRef.current || documentRef.current !== base ||
+      fresh.document.path !== base.path || fresh.document.blake3Hash === base.blake3Hash
+    ) return;
+    if (dirtyRef.current) setConflict(true);
+    else await onSaved(fresh);
+  }, [onSaved]);
+  const checkForExternalChangeRef = useRef(checkForExternalChange);
+  checkForExternalChangeRef.current = checkForExternalChange;
+
+  const listedHash = allDocuments.find((d) => d.path === docBundle.document.path)?.blake3Hash;
+  useEffect(() => {
+    if (listedHash && listedHash !== documentRef.current.blake3Hash) {
+      void checkForExternalChangeRef.current();
+    }
+  }, [listedHash]);
+
+  const resolveConflict = async (keepMine: boolean) => {
+    setEditorError(null);
+    try {
+      const fresh = await vaultApi.getDocument(documentRef.current.path);
+      if (keepMine) {
+        if (fresh) {
+          documentRef.current = { ...documentRef.current, blake3Hash: fresh.document.blake3Hash };
+        }
+        await handleSave();
+      } else if (fresh) {
+        markClean();
+        await onSaved(fresh);
+      }
+    } catch (err) {
+      setEditorError(errorMessage(err, "Notiz konnte nicht neu geladen werden."));
+    }
+  };
 
   // Global keyboard shortcuts: Ctrl+S, Ctrl+F, Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y
   useEffect(() => {
@@ -298,7 +442,7 @@ export function HybridEditor({
       const key = e.key.toLowerCase();
       if (key === "s") {
         e.preventDefault();
-        if (!saving) void handleSave();
+        void handleSave();
       } else if (key === "f") {
         e.preventDefault();
         setFindOpen(true);
@@ -318,14 +462,18 @@ export function HybridEditor({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleRedo, handleSave, handleUndo, mode, saving]);
+  }, [handleRedo, handleSave, handleUndo, mode]);
 
-  // Debounced Auto-Save (1.5s) & beforeunload protection
+  // Auto-save 1.5s after the last edit, at the latest every 10s, & beforeunload protection
   useEffect(() => {
-    if (!autoSave || !dirty || saving) return;
-    const timer = window.setTimeout(() => void handleSave(), 1500);
+    if (!autoSave || !dirty || saving || conflict) return;
+    const latest = dirtySinceRef.current + 10_000 - Date.now();
+    const timer = window.setTimeout(() => {
+      dirtySinceRef.current = Date.now();
+      void handleSave();
+    }, Math.min(1500, Math.max(0, latest)));
     return () => window.clearTimeout(timer);
-  }, [autoSave, dirty, saving, handleSave]);
+  }, [autoSave, blocks, conflict, dirty, frontmatter, rawMarkdown, saving, handleSave]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -386,8 +534,7 @@ export function HybridEditor({
     if (!findQuery || findMatches.length === 0) return;
     const match = findMatches[activeMatchIdx] ?? findMatches[0];
     if (mode === "raw") {
-      setRawMarkdown(rawMarkdown.slice(0, match.start) + replaceQuery + rawMarkdown.slice(match.end));
-      setDirty(true);
+      editRaw(rawMarkdown.slice(0, match.start) + replaceQuery + rawMarkdown.slice(match.end));
     } else if (match.blockId) {
       commitBlocks(replaceMatchInBlocks(blocksRef.current, match, replaceQuery));
     }
@@ -396,8 +543,7 @@ export function HybridEditor({
   const handleReplaceAll = () => {
     if (!findQuery || findMatches.length === 0) return;
     if (mode === "raw") {
-      setRawMarkdown(replaceAllOccurrences(rawMarkdown, findQuery, replaceQuery, findCaseSensitive));
-      setDirty(true);
+      editRaw(replaceAllOccurrences(rawMarkdown, findQuery, replaceQuery, findCaseSensitive));
     } else {
       commitBlocks(replaceAllInBlocks(blocksRef.current, findQuery, replaceQuery, findCaseSensitive));
     }
@@ -412,11 +558,11 @@ export function HybridEditor({
     }
     setEditorError(null);
     try {
-      if (dirty) await handleSave();
+      if (!(await flush())) return;
       await onRenameDocument(docBundle.document.path, target);
       setRenaming(false);
     } catch (err) {
-      setEditorError(err instanceof Error ? err.message : "Umbenennen fehlgeschlagen.");
+      setEditorError(errorMessage(err, "Umbenennen fehlgeschlagen."));
     }
   };
 
@@ -438,7 +584,7 @@ export function HybridEditor({
       const base64 = await fileToBase64(file);
       return await vaultApi.saveAsset(file.name?.trim() || "pasted.png", base64);
     } catch (err) {
-      setEditorError(err instanceof Error ? err.message : "Bild-Upload fehlgeschlagen.");
+      setEditorError(errorMessage(err, "Bild-Upload fehlgeschlagen."));
       return null;
     } finally {
       setUploadingImage(false);
@@ -449,10 +595,8 @@ export function HybridEditor({
     (relPath: string) => {
       const embed = `![[${relPath}]]`;
       if (mode === "raw") {
-        setRawMarkdown((prev) =>
-          prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${embed}\n` : `${embed}\n`,
-        );
-        setDirty(true);
+        const prev = rawRef.current;
+        editRaw(prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${embed}\n` : `${embed}\n`);
         return;
       }
       const current = blocksRef.current;
@@ -465,7 +609,7 @@ export function HybridEditor({
       commitBlocks(next);
       if (mode === "hybrid") setPendingFocus({ blockId: newBlock.id, position: "end" });
     },
-    [activeBlockId, commitBlocks, docBundle.document.id, mode, zoomState.endIdx, zoomState.isZoomed, zoomState.rootDepth],
+    [activeBlockId, commitBlocks, docBundle.document.id, editRaw, mode, zoomState.endIdx, zoomState.isZoomed, zoomState.rootDepth],
   );
 
   const handlePasteInBlock = useCallback(
@@ -494,10 +638,10 @@ export function HybridEditor({
       const end = e.currentTarget.selectionEnd ?? rawMarkdown.length;
       const relPath = await uploadImageFile(imgFile);
       if (!relPath) return;
-      setRawMarkdown((prev) => `${prev.slice(0, start)}![[${relPath}]]${prev.slice(end)}`);
-      setDirty(true);
+      const prev = rawRef.current;
+      editRaw(`${prev.slice(0, start)}![[${relPath}]]${prev.slice(end)}`);
     },
-    [rawMarkdown.length, uploadImageFile],
+    [editRaw, rawMarkdown.length, uploadImageFile],
   );
 
   const handleImageFileSelect = useCallback(
@@ -567,11 +711,27 @@ export function HybridEditor({
     setPendingFocus({ blockId: block.id, position: nextCursor });
   };
 
-  const applyBlockRefSuggestion = (block: Block, candidate: BlockRefCandidate) => {
+  const applyBlockRefSuggestion = async (block: Block, candidate: BlockRefCandidate) => {
     if (!menu || menu.kind !== "blockRef") return;
-    const { nextValue, nextCursor } = applyInlineInsertion(block.rawContent, menu.triggerStart, menu.triggerEnd, `((${candidate.blockId}))`);
-    updateBlock(block.id, { rawContent: nextValue, plainText: nextValue });
+    const { triggerStart, triggerEnd } = menu;
     setMenu(null);
+    // Only a written `^id` is stable; automatic IDs change when blocks are inserted above.
+    let refId = candidate.blockId;
+    if (!candidate.isLocal) {
+      try {
+        refId = await vaultApi.materializeBlockId(candidate.docPath, candidate.blockId);
+      } catch (err) {
+        setEditorError(errorMessage(err, "Block-Referenz konnte nicht erstellt werden."));
+        return;
+      }
+    }
+    const target = blocksRef.current.find((b) => b.id === block.id);
+    const trigger = block.rawContent.slice(triggerStart, triggerEnd);
+    if (!target || target.rawContent.slice(triggerStart, triggerEnd) !== trigger) return;
+    let next = blocksRef.current;
+    if (candidate.isLocal) ({ blocks: next, id: refId } = assignExplicitId(next, candidate.blockId));
+    const { nextValue, nextCursor } = applyInlineInsertion(target.rawContent, triggerStart, triggerEnd, `((${refId}))`);
+    commitBlocks(next.map((b) => (b.id === block.id ? { ...b, rawContent: nextValue, plainText: nextValue } : b)));
     setPendingFocus({ blockId: block.id, position: nextCursor });
   };
 
@@ -601,24 +761,28 @@ export function HybridEditor({
   };
 
   const handleCopyLazyBlockRef = async (block: Block) => {
-    if (dirty) await handleSave();
-    const materializedId = await vaultApi.materializeBlockId(docBundle.document.path, block.id);
-    updateBlock(block.id, { hasExplicitId: true }, { skipHistory: true });
-    await navigator.clipboard?.writeText(`((${materializedId}))`).catch(() => {});
-    setCopiedId(block.id);
+    // A divider line has no room for an ID.
+    if (block.blockType === "divider") return;
+    const { blocks: next, id } = assignExplicitId(blocksRef.current, block.id);
+    if (next !== blocksRef.current) {
+      commitBlocks(next, { skipHistory: true });
+      setZoomBlockId((curr) => (curr === block.id ? id : curr));
+      setActiveBlockId((curr) => (curr === block.id ? id : curr));
+    }
+    if (!(await flush())) return;
+    await navigator.clipboard?.writeText(`((${id}))`).catch(() => {});
+    setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
-    const fresh = await vaultApi.getDocument(docBundle.document.path);
-    if (fresh) await onSaved(fresh);
   };
 
   const addFrontmatterProperty = () => {
     const k = newPropKey.trim();
     const v = newPropVal.trim();
     if (!k || !v) return;
-    setFrontmatter((prev) => ({ ...prev, [k]: v }));
+    showFrontmatter({ ...frontmatterRef.current, [k]: v });
     setNewPropKey("");
     setNewPropVal("");
-    setDirty(true);
+    markDirty();
   };
 
   const cycleTaskInBlock = (blk: Block) => updateBlock(blk.id, buildNextTaskPatch(blk));
@@ -631,14 +795,19 @@ export function HybridEditor({
     }
     setActiveBlockId(blockId);
     if (mode === "raw") {
-      setMode("hybrid");
-      setPendingFocus({ blockId, position: "end" });
+      // Saving raw edits renews the blocks, so find the target again by its position.
+      void switchMode("hybrid").then(() => {
+        const target = blocksRef.current[targetIdx];
+        if (modeRef.current !== "raw" || !dirtyRef.current) {
+          if (target) setPendingFocus({ blockId: target.id, position: "end" });
+        }
+      });
     } else if (mode === "hybrid") {
       setPendingFocus({ blockId, position: "end" });
     } else {
       blockWrapperRefs.current[blockId]?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [mode, zoomState.endIdx, zoomState.isZoomed, zoomState.startIdx]);
+  }, [mode, switchMode, zoomState.endIdx, zoomState.isZoomed, zoomState.startIdx]);
 
   const handleExportCleanMarkdown = () => {
     const sourceMd =
@@ -693,7 +862,7 @@ export function HybridEditor({
           } else if (menu.kind === "wiki" && filteredWikiDocs[safeIdx]) {
             applyWikiSuggestion(blk, filteredWikiDocs[safeIdx]);
           } else if (menu.kind === "blockRef" && filteredBlockRefs[safeIdx]) {
-            applyBlockRefSuggestion(blk, filteredBlockRefs[safeIdx]);
+            void applyBlockRefSuggestion(blk, filteredBlockRefs[safeIdx]);
           }
           return;
         }
@@ -871,7 +1040,7 @@ export function HybridEditor({
           </button>
 
           <button
-            onClick={() => setHistoryOpen(true)}
+            onClick={() => void flush().then((ok) => { if (ok) setHistoryOpen(true); })}
             title="Versionsverlauf (Snapshots)"
             className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-[11px] font-medium text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
           >
@@ -907,13 +1076,13 @@ export function HybridEditor({
           </button>
 
           <div className="flex rounded-xl border border-zinc-800 bg-zinc-900 p-0.5 text-xs">
-            <button onClick={() => setMode("hybrid")} className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${mode === "hybrid" ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"}`}>
+            <button onClick={() => void switchMode("hybrid")} className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${mode === "hybrid" ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"}`}>
               <PenLine className="h-3.5 w-3.5" />Hybrid-Editor
             </button>
-            <button onClick={() => setMode("preview")} className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${mode === "preview" ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"}`}>
+            <button onClick={() => void switchMode("preview")} className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${mode === "preview" ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"}`}>
               <Eye className="h-3.5 w-3.5" />Leseansicht
             </button>
-            <button onClick={() => setMode("raw")} className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${mode === "raw" ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"}`}>
+            <button onClick={() => void switchMode("raw")} className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition ${mode === "raw" ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"}`}>
               <FileCode2 className="h-3.5 w-3.5" />Markdown
             </button>
           </div>
@@ -992,6 +1161,23 @@ export function HybridEditor({
         </div>
       )}
 
+      {conflict && (
+        <div className="mx-6 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            Diese Notiz wurde außerhalb des Editors geändert. Deine Änderungen sind noch nicht gespeichert.
+          </span>
+          <span className="flex items-center gap-1.5">
+            <button onClick={() => void resolveConflict(false)} className="rounded-lg border border-amber-500/40 px-2.5 py-1 font-medium hover:bg-amber-500/20">
+              Neu laden
+            </button>
+            <button onClick={() => void resolveConflict(true)} className="rounded-lg bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500">
+              Meine Version behalten
+            </button>
+          </span>
+        </div>
+      )}
+
       {editorError && (
         <div className="mx-6 mt-3 flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
           <span className="flex items-center gap-2">
@@ -1053,7 +1239,7 @@ export function HybridEditor({
             {mode === "raw" ? (
               <textarea
                 value={rawMarkdown}
-                onChange={(e) => { setRawMarkdown(e.target.value); setDirty(true); }}
+                onChange={(e) => editRaw(e.target.value)}
                 onPaste={(e) => void handlePasteInRaw(e)}
                 spellCheck={false}
                 className="h-[62vh] w-full rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 font-mono text-xs leading-relaxed text-zinc-200 outline-none focus:border-indigo-500"
@@ -1240,7 +1426,7 @@ export function HybridEditor({
                           blockRefs={filteredBlockRefs}
                           onApplySlash={(opt) => applySlashOption(blk, opt)}
                           onApplyWiki={(doc) => applyWikiSuggestion(blk, doc)}
-                          onApplyBlockRef={(cand) => applyBlockRefSuggestion(blk, cand)}
+                          onApplyBlockRef={(cand) => void applyBlockRefSuggestion(blk, cand)}
                         />
                       )}
 
@@ -1285,8 +1471,7 @@ export function HybridEditor({
                 docTitle={docBundle.document.title}
                 onMentionLinked={async () => {
                   await loadBacklinks(docBundle.document.id);
-                  const fresh = await vaultApi.getDocument(docBundle.document.path).catch(() => null);
-                  if (fresh) await onSaved(fresh);
+                  await checkForExternalChange();
                 }}
               />
             )}

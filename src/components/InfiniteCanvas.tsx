@@ -434,9 +434,12 @@ export function InfiniteCanvas({
     const text = node.text ?? "";
     setConvertingNodeId(node.id);
     try {
-      const created = await vaultApi.createDocument(title, title);
+      const fileName = title.replace(/[\\/:*?"<>|#^[\]]/g, "-");
+      const created = await vaultApi.createUniqueDocument(
+        `${fileName}.md`,
+        `# ${title}\n\n${text}\n`,
+      );
       const docPath = created.document.path;
-      await vaultApi.saveMarkdownDocument(docPath, `# ${title}\n\n${text}`);
       const current = canvasRef.current ?? canvas;
       const next: CanvasData = {
         ...current,

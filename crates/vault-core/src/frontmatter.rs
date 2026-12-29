@@ -1,3 +1,5 @@
+use crate::parser::{parse_fence_open, strip_fence_close};
+
 /// Formats a scalar value for safe insertion into YAML frontmatter.
 pub fn format_frontmatter_scalar(value: &str) -> String {
     let trimmed = value.trim();
@@ -12,11 +14,72 @@ pub fn format_frontmatter_scalar(value: &str) -> String {
         || trimmed.starts_with('[')
         || trimmed.starts_with('{')
         || trimmed.starts_with('"')
+        || trimmed.contains('\n')
     {
-        format!("\"{}\"", trimmed.replace('"', "\\\""))
+        quote_yaml(trimmed)
     } else {
         trimmed.to_string()
     }
+}
+
+pub(crate) fn quote_yaml(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "")
+        .replace('\n', "\\n");
+    format!("\"{}\"", escaped)
+}
+
+pub(crate) fn unescape_yaml(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other @ ('"' | '\\' | '/')) => out.push(other),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Removes a YAML frontmatter key together with its nested lines.
+pub fn remove_frontmatter_property(raw_md: &str, key: &str) -> String {
+    let mut out = String::with_capacity(raw_md.len());
+    let mut skipping = false;
+    let mut inside = false;
+    for (n, line) in raw_md.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim();
+        if n == 0 {
+            inside = trimmed == "---";
+        } else if inside && matches!(trimmed, "---" | "...") {
+            inside = false;
+            skipping = false;
+        } else if inside {
+            let nested = line.starts_with([' ', '\t']) || trimmed.starts_with("- ");
+            if skipping && nested {
+                continue;
+            }
+            skipping = trimmed
+                .split_once(':')
+                .is_some_and(|(k, _)| k.trim() == key);
+            if skipping {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Inserts or updates a YAML frontmatter key in `raw_md` while preserving the document body verbatim.
@@ -115,14 +178,56 @@ pub fn rewrite_wiki_links_in_markdown(
     }
 
     let mut out = String::with_capacity(markdown.len());
-    let mut rest = markdown;
+    let mut fence: Option<&str> = None;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(open) = fence {
+            if strip_fence_close(trimmed, open)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('^'))
+            {
+                fence = None;
+            }
+            out.push_str(line);
+        } else if let Some((open, _)) = parse_fence_open(trimmed) {
+            fence = Some(open);
+            out.push_str(line);
+        } else {
+            rewrite_links_in_line(line, &lower_targets, new_target, &mut out);
+        }
+    }
+    out
+}
 
+/// End of the inline code span starting at `start`, if it is closed on this line.
+fn inline_code_end(line: &str, start: usize) -> Option<usize> {
+    let ticks = line[start..].bytes().take_while(|&b| b == b'`').count();
+    let mut pos = start + ticks;
+    while let Some(rel) = line[pos..].find('`') {
+        let run_start = pos + rel;
+        let run = line[run_start..].bytes().take_while(|&b| b == b'`').count();
+        pos = run_start + run;
+        if run == ticks {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn rewrite_links_in_line(line: &str, lower_targets: &[String], new_target: &str, out: &mut String) {
+    let mut rest = line;
     while let Some(start) = rest.find("[[") {
+        if let Some(tick) = rest[..start].find('`') {
+            let end = inline_code_end(rest, tick)
+                .unwrap_or_else(|| tick + rest[tick..].bytes().take_while(|&b| b == b'`').count());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
         out.push_str(&rest[..start]);
         let after_open = &rest[start + 2..];
         let Some(end) = after_open.find("]]") else {
             out.push_str(&rest[start..]);
-            return out;
+            return;
         };
         let inner = &after_open[..end];
         let (target_and_anchor, alias_part) = match inner.split_once('|') {
@@ -156,7 +261,6 @@ pub fn rewrite_wiki_links_in_markdown(
     }
 
     out.push_str(rest);
-    out
 }
 
 #[cfg(test)]

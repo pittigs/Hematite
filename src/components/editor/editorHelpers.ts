@@ -4,7 +4,7 @@ import type {
   DocumentSummary,
   SearchResult,
 } from "../../types/vault";
-import { parseInlineTokens, stripExplicitBlockIds } from "../../utils/markdownRich";
+import { parseInlineTokens, stripExplicitBlockIds } from "../../utils/markdownRich.ts";
 
 export const MAX_HISTORY = 50;
 
@@ -522,7 +522,8 @@ export function buildBlockRefCandidates(
   }
 
   for (const r of remoteBlockRefs) {
-    if (seen.has(r.blockId)) continue;
+    // Hits from this note come from the saved file; the blocks above are more current.
+    if (r.docPath === docPath || seen.has(r.blockId)) continue;
     seen.add(r.blockId);
     items.push({
       blockId: r.blockId,
@@ -774,4 +775,65 @@ export function buildHoverPreviewFromDoc(doc: {
     snippet: snippet || "(Leeres Dokument)",
     tags: doc.document.tags,
   };
+}
+
+/** Gives a block a permanent `^id`, so references to it survive edits above it. */
+export function assignExplicitId(
+  blocks: Block[],
+  blockId: string,
+): { blocks: Block[]; id: string } {
+  const target = blocks.find((b) => b.id === blockId);
+  if (!target || target.hasExplicitId) return { blocks, id: blockId };
+  const used = new Set(blocks.map((b) => b.id));
+  let id: string;
+  do {
+    id = `b-${Math.random().toString(36).slice(2, 10).padEnd(8, "0")}`;
+  } while (used.has(id));
+  return {
+    id,
+    blocks: blocks.map((b) => {
+      if (b.id === blockId) return { ...b, id, hasExplicitId: true };
+      return b.parentBlockId === blockId ? { ...b, parentBlockId: id } : b;
+    }),
+  };
+}
+
+/**
+ * Takes over what the backend derived from a save (tags, task dates, block types) without
+ * disturbing the editor: blocks edited since `sent`, the focused block and empty blocks stay as
+ * they are, and block IDs do not change, so the text cursor is never lost.
+ */
+export function adoptSavedBlocks(
+  current: Block[],
+  sent: Block[],
+  saved: Block[],
+  focusedId: string | null,
+): Block[] {
+  const written = sent.filter(
+    (b) => b.blockType !== "paragraph" || b.rawContent.trim() !== "",
+  );
+  if (written.length !== saved.length) return current;
+  const savedFor = new Map(written.map((b, i) => [b, saved[i]] as const));
+  return current.map((block) => {
+    const next = savedFor.get(block);
+    if (!next) return block;
+    if (
+      next.blockType === block.blockType &&
+      next.rawContent === block.rawContent
+    ) {
+      return {
+        ...block,
+        plainText: next.plainText,
+        properties: next.properties,
+        tags: next.tags,
+        task: next.task,
+      };
+    }
+    if (block.id === focusedId) return block;
+    return {
+      ...next,
+      id: next.hasExplicitId ? next.id : block.id,
+      collapsed: block.collapsed,
+    };
+  });
 }

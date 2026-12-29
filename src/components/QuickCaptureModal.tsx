@@ -76,7 +76,11 @@ export function QuickCaptureModal({
           : `- ${cleanText}`;
       const base = daily.rawMarkdown.replace(/\s+$/, "");
       const nextMd = base.length > 0 ? `${base}\n${line}\n` : `${line}\n`;
-      await vaultApi.saveMarkdownDocument(daily.document.path, nextMd);
+      await vaultApi.saveMarkdownDocument(
+        daily.document.path,
+        nextMd,
+        daily.document.blake3Hash,
+      );
       await onCaptured();
       onClose();
     } catch (err) {

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { vaultApi } from "../api/bridge";
 import type { DocumentSummary, SearchResponse } from "../types/vault";
+import { splitSnippet } from "../utils/snippet.ts";
 
 export interface CommandPaletteAction {
   id: string;
@@ -481,10 +482,15 @@ export function CommandPalette({
                       BM25 {hit.bm25Score.toFixed(2)}
                     </span>
                   </div>
-                  <div
-                    className="text-xs leading-relaxed text-zinc-300"
-                    dangerouslySetInnerHTML={{ __html: hit.snippet }}
-                  />
+                  <div className="text-xs leading-relaxed text-zinc-300">
+                    {splitSnippet(hit.snippet).map((part, i) =>
+                      part.marked ? (
+                        <mark key={i}>{part.text}</mark>
+                      ) : (
+                        <span key={i}>{part.text}</span>
+                      ),
+                    )}
+                  </div>
                 </button>
               );
             })

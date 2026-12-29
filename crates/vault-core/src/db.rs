@@ -1,14 +1,16 @@
+use crate::fs_utils::path_stem_str;
 use crate::model::{
     BacklinkItem, Block, BlockLookup, BlockType, BrokenLinkInfo, CanvasData, DatabaseQuery,
     DatabaseQueryResult, DatabaseRow, Document, DocumentSnapshot, DocumentSummary, HubDocInfo,
     IndexStats, LinkType, OptimizeReport, SearchResponse, SearchResult, TaskMetadata, TaskStatus,
     TaskViewItem, UnlinkedMention, VaultAnalytics,
 };
-use crate::parser::{parse_markdown_document, ParsedDocument};
+use crate::parser::{deterministic_doc_id, parse_markdown_document, ParsedDocument};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,7 +46,19 @@ impl Database {
         Ok(db)
     }
 
+    /// Bump whenever the parser or schema changes, so cached rows are rebuilt from the files.
+    const INDEX_VERSION: i64 = 1;
+
     fn init_schema(&self) -> Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < Self::INDEX_VERSION {
+            self.conn.execute_batch(
+                "DROP TABLE IF EXISTS canvas_nodes;
+                 DROP TABLE IF EXISTS canvas_edges;",
+            )?;
+        }
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS documents (
@@ -127,7 +141,7 @@ impl Database {
             END;
 
             CREATE TABLE IF NOT EXISTS canvas_nodes (
-                id TEXT PRIMARY KEY,
+                id TEXT NOT NULL,
                 canvas_path TEXT NOT NULL,
                 ref_doc_path TEXT,
                 ref_block_id TEXT,
@@ -135,15 +149,17 @@ impl Database {
                 y REAL NOT NULL,
                 width REAL NOT NULL,
                 height REAL NOT NULL,
-                node_type TEXT NOT NULL
+                node_type TEXT NOT NULL,
+                PRIMARY KEY (canvas_path, id)
             );
 
             CREATE TABLE IF NOT EXISTS canvas_edges (
-                id TEXT PRIMARY KEY,
+                id TEXT NOT NULL,
                 canvas_path TEXT NOT NULL,
                 from_node_id TEXT NOT NULL,
                 to_node_id TEXT NOT NULL,
-                label TEXT
+                label TEXT,
+                PRIMARY KEY (canvas_path, id)
             );
 
             CREATE TABLE IF NOT EXISTS doc_snapshots (
@@ -157,6 +173,13 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_snapshots_path_time ON doc_snapshots(doc_path, created_at DESC);
             ",
         )?;
+        if version < Self::INDEX_VERSION {
+            // Snapshots are user data and stay; everything else is rebuilt on the next scan.
+            self.conn.execute_batch(&format!(
+                "BEGIN; DELETE FROM documents; PRAGMA user_version = {}; COMMIT;",
+                Self::INDEX_VERSION
+            ))?;
+        }
         Ok(())
     }
 
@@ -166,6 +189,7 @@ impl Database {
 
         let existing_hashes = self.load_existing_hashes()?;
         let mut disk_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut unreadable_files: Vec<String> = Vec::new();
 
         for entry in WalkDir::new(vault_path)
             .follow_links(false)
@@ -179,7 +203,16 @@ impl Database {
                         || name == "dist"))
             })
         {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    // An unreadable subfolder must not block the rest of the vault.
+                    let path = err.path().unwrap_or(vault_path);
+                    let rel = path.strip_prefix(vault_path).unwrap_or(path);
+                    unreadable_files.push(rel.to_string_lossy().replace('\\', "/"));
+                    continue;
+                }
+            };
             if entry.file_type().is_file() {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) == Some("md") {
@@ -191,6 +224,8 @@ impl Database {
             }
         }
 
+        // A fixed order keeps the owner of a duplicate ID stable across rebuilds.
+        disk_files.sort();
         let files_scanned = disk_files.len();
         let disk_set: HashSet<String> = disk_files.iter().map(|(r, _)| r.clone()).collect();
         let deleted_paths: Vec<String> = existing_hashes
@@ -201,14 +236,16 @@ impl Database {
 
         enum FileWorkResult {
             Unchanged,
-            Parsed(ParsedDocument),
+            Parsed(Box<ParsedDocument>),
+            Unreadable(String),
         }
 
         let work_results: Vec<Result<FileWorkResult>> = disk_files
             .par_iter()
             .map(|(rel_path, abs_path)| {
-                let content = fs::read_to_string(abs_path)
-                    .with_context(|| format!("Failed to read {}", abs_path.display()))?;
+                let Ok(content) = fs::read_to_string(abs_path) else {
+                    return Ok(FileWorkResult::Unreadable(rel_path.clone()));
+                };
                 let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
                 if existing_hashes.get(rel_path).map(|h| h == &hash).unwrap_or(false) {
                     return Ok(FileWorkResult::Unchanged);
@@ -227,12 +264,9 @@ impl Database {
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(updated_at);
 
-                Ok(FileWorkResult::Parsed(parse_markdown_document(
-                    rel_path,
-                    &content,
-                    created_at,
-                    updated_at,
-                )))
+                Ok(FileWorkResult::Parsed(Box::new(parse_markdown_document(
+                    rel_path, &content, created_at, updated_at,
+                ))))
             })
             .collect();
 
@@ -242,6 +276,7 @@ impl Database {
             match res? {
                 FileWorkResult::Unchanged => files_skipped_unchanged += 1,
                 FileWorkResult::Parsed(doc) => parsed_docs.push(doc),
+                FileWorkResult::Unreadable(path) => unreadable_files.push(path),
             }
         }
 
@@ -276,6 +311,7 @@ impl Database {
             total_blocks,
             total_links,
             total_tasks,
+            unreadable_files,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -307,16 +343,128 @@ impl Database {
         Ok(map)
     }
 
-    fn upsert_parsed_doc_in_tx(tx: &rusqlite::Transaction<'_>, parsed: &ParsedDocument) -> Result<()> {
+    /// Copied notes can carry a frontmatter `id` or `^block-id` that another note already uses.
+    /// The note indexed first keeps it; this one gets IDs derived from its own path.
+    fn resolve_identity_conflicts<'a>(
+        conn: &Connection,
+        parsed: &'a ParsedDocument,
+    ) -> Result<Cow<'a, ParsedDocument>> {
+        let path = &parsed.document.path;
+        let mut parsed = Cow::Borrowed(parsed);
+        let doc_id_taken = conn
+            .prepare_cached("SELECT 1 FROM documents WHERE id = ?1 AND path <> ?2")?
+            .exists(params![parsed.document.id, path])?;
+        if doc_id_taken {
+            parsed.to_mut().reassign_doc_id(deterministic_doc_id(path));
+        }
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM blocks b INNER JOIN documents d ON d.id = b.doc_id
+             WHERE b.id = ?1 AND d.path <> ?2",
+        )?;
+        let mut taken: HashSet<String> = HashSet::new();
+        for pb in &parsed.blocks {
+            if stmt.exists(params![pb.block.id, path])? {
+                taken.insert(pb.block.id.clone());
+            }
+        }
+        if !taken.is_empty() {
+            parsed.to_mut().ensure_unique_block_ids(&taken);
+        }
+        Ok(parsed)
+    }
+
+    /// Parses a note with the same IDs it has (or would get) in the index.
+    pub fn parse_for_index(
+        &self,
+        rel_path: &str,
+        markdown: &str,
+        now: i64,
+    ) -> Result<ParsedDocument> {
+        let parsed = parse_markdown_document(rel_path, markdown, now, now);
+        Ok(Self::resolve_identity_conflicts(&self.conn, &parsed)?.into_owned())
+    }
+
+    pub fn document_hash(&self, rel_path: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT blake3_hash FROM documents WHERE path = ?1",
+                params![rel_path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Notes whose links point to `doc_id`, with the link targets as written.
+    pub fn links_to_document(&self, doc_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT d.path, l.target_raw
+             FROM links l INNER JOIN documents d ON d.id = l.source_doc_id
+             WHERE l.target_doc_id = ?1 AND l.link_type IN ('wiki_link', 'embed', 'property_rel')
+             ORDER BY d.path, l.target_raw",
+        )?;
+        let rows = stmt.query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Resolves a link target the same way the link index does.
+    pub fn resolve_link_target(&self, target: &str) -> Result<Option<String>> {
+        Ok(lookup_link_target(&Self::build_doc_lookup(&self.conn)?, target).cloned())
+    }
+
+    /// Maps lowercase names to document IDs. Full paths win over titles, then file names, then aliases.
+    fn build_doc_lookup(conn: &Connection) -> Result<HashMap<String, String>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, path, title, json(frontmatter_jsonb) FROM documents ORDER BY path",
+        )?;
+        let docs = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut lookup: HashMap<String, String> = HashMap::new();
+        let mut add = |key: &str, id: &String| {
+            lookup
+                .entry(key.to_lowercase())
+                .or_insert_with(|| id.clone());
+        };
+        for (id, path, _, _) in &docs {
+            add(path.strip_suffix(".md").unwrap_or(path), id);
+        }
+        for (id, _, title, _) in &docs {
+            add(title, id);
+        }
+        for (id, path, _, _) in &docs {
+            add(&path_stem_str(path), id);
+        }
+        for (id, _, _, fm_str) in &docs {
+            let fm: BTreeMap<String, Value> = serde_json::from_str(fm_str).unwrap_or_default();
+            for alias in extract_frontmatter_aliases(&fm) {
+                add(&alias, id);
+            }
+        }
+        Ok(lookup)
+    }
+
+    fn upsert_parsed_doc_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        parsed: &ParsedDocument,
+    ) -> Result<()> {
+        tx.execute(
+            "DELETE FROM documents WHERE path = ?1",
+            params![parsed.document.path],
+        )?;
+        let parsed = &*Self::resolve_identity_conflicts(tx, parsed)?;
         let doc = &parsed.document;
         let fm_json = serde_json::to_string(&doc.frontmatter)?;
         let tags_json = serde_json::to_string(&doc.tags)?;
-
-        // Delete existing document row by path or id cleanly so cascade refreshes blocks/tasks/links.
-        tx.execute(
-            "DELETE FROM documents WHERE path = ?1 OR id = ?2",
-            params![doc.path, doc.id],
-        )?;
 
         tx.prepare_cached(
             "INSERT INTO documents (id, path, title, blake3_hash, frontmatter_jsonb, tags_json, created_at, updated_at)
@@ -334,7 +482,7 @@ impl Database {
         ])?;
 
         let mut block_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO blocks
+            "INSERT INTO blocks
              (id, doc_id, parent_block_id, depth, sort_order, block_type, heading_level, code_lang,
               has_explicit_id, raw_content, plain_text, properties_jsonb, tags_json, collapsed, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, jsonb(?12), ?13, ?14, ?15)",
@@ -398,38 +546,7 @@ impl Database {
     }
 
     fn resolve_links_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        let mut doc_lookup: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, path, title, json(frontmatter_jsonb) FROM documents")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, path, title, fm_str) = row?;
-                doc_lookup.insert(title.to_lowercase(), id.clone());
-                let stem = Path::new(&path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&path)
-                    .to_lowercase();
-                doc_lookup.entry(stem).or_insert_with(|| id.clone());
-                let path_no_ext = path.strip_suffix(".md").unwrap_or(&path).to_lowercase();
-                doc_lookup.entry(path_no_ext).or_insert_with(|| id.clone());
-
-                let fm: BTreeMap<String, Value> = serde_json::from_str(&fm_str).unwrap_or_default();
-                for alias in extract_frontmatter_aliases(&fm) {
-                    doc_lookup
-                        .entry(alias.to_lowercase())
-                        .or_insert_with(|| id.clone());
-                }
-            }
-        }
+        let doc_lookup = Self::build_doc_lookup(tx)?;
 
         let mut block_lookup: HashMap<String, String> = HashMap::new();
         {
@@ -470,8 +587,7 @@ impl Database {
                     upd.execute(params![Option::<String>::None, Option::<String>::None, link_id])?;
                 }
             } else {
-                let key = target_raw.to_lowercase();
-                if let Some(doc_id) = doc_lookup.get(&key) {
+                if let Some(doc_id) = lookup_link_target(&doc_lookup, &target_raw) {
                     upd.execute(params![doc_id, Option::<String>::None, link_id])?;
                 } else {
                     upd.execute(params![Option::<String>::None, Option::<String>::None, link_id])?;
@@ -583,26 +699,26 @@ impl Database {
             return Ok(Some((doc, blocks)));
         }
 
-        // Fall back to case-insensitive frontmatter alias match
-        let needle = target.trim().to_lowercase();
-        if needle.is_empty() {
+        // Fall back to the link index rules: file name, alias, `.md` suffix, heading anchor
+        let Some(doc_id) = self.resolve_link_target(target)? else {
             return Ok(None);
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, title, blake3_hash, json(frontmatter_jsonb), tags_json, created_at, updated_at
-             FROM documents",
-        )?;
-        let rows = stmt.query_map([], Self::map_document_row)?;
-        for row in rows {
-            let candidate = row?;
-            let aliases = extract_frontmatter_aliases(&candidate.frontmatter);
-            if aliases.iter().any(|a| a.to_lowercase() == needle) {
-                let blocks = self.load_blocks_for_doc(&candidate.id)?;
-                return Ok(Some((candidate, blocks)));
+        };
+        let doc = self
+            .conn
+            .query_row(
+                "SELECT id, path, title, blake3_hash, json(frontmatter_jsonb), tags_json, created_at, updated_at
+                 FROM documents WHERE id = ?1",
+                params![doc_id],
+                Self::map_document_row,
+            )
+            .optional()?;
+        match doc {
+            Some(doc) => {
+                let blocks = self.load_blocks_for_doc(&doc.id)?;
+                Ok(Some((doc, blocks)))
             }
+            None => Ok(None),
         }
-
-        Ok(None)
     }
 
     fn map_document_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
@@ -1124,7 +1240,7 @@ impl Database {
 
         {
             let mut n_stmt = tx.prepare_cached(
-                "INSERT INTO canvas_nodes (id, canvas_path, ref_doc_path, ref_block_id, x, y, width, height, node_type)
+                "INSERT OR REPLACE INTO canvas_nodes (id, canvas_path, ref_doc_path, ref_block_id, x, y, width, height, node_type)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for n in &canvas.nodes {
@@ -1142,7 +1258,7 @@ impl Database {
             }
 
             let mut e_stmt = tx.prepare_cached(
-                "INSERT INTO canvas_edges (id, canvas_path, from_node_id, to_node_id, label)
+                "INSERT OR REPLACE INTO canvas_edges (id, canvas_path, from_node_id, to_node_id, label)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for e in &canvas.edges {
@@ -1523,6 +1639,16 @@ impl Database {
     }
 }
 
+fn lookup_link_target<'a>(lookup: &'a HashMap<String, String>, target: &str) -> Option<&'a String> {
+    let key = target.trim().to_lowercase();
+    let without_anchor = key.split('#').next().unwrap_or(&key).trim_end();
+    let find = |k: &str| lookup.get(k).or_else(|| lookup.get(k.strip_suffix(".md")?));
+    if without_anchor.is_empty() {
+        return None;
+    }
+    find(&key).or_else(|| find(without_anchor))
+}
+
 fn matches_tag(doc_tags: &[String], required_tag: Option<&str>) -> bool {
     let Some(req) = required_tag else {
         return true;
@@ -1645,10 +1771,13 @@ fn parse_search_query(raw: &str) -> ParsedSearchQuery {
         } else {
             let cleaned: String = token
                 .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .map(|c| if c.is_alphanumeric() { c } else { ' ' })
                 .collect();
-            if !cleaned.is_empty() {
-                parsed.terms.push(cleaned);
+            // Punctuation separates words in the index as well, so `src/main.rs` becomes
+            // the word sequence `src main rs`.
+            let words = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !words.is_empty() {
+                parsed.terms.push(words);
             }
         }
     }

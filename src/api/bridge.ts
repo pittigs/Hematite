@@ -44,12 +44,31 @@ function authHeaders(): Record<string, string> {
   }
 }
 
+/** Tauri rejects with plain strings, the HTTP backend with `Error`. */
+export function errorMessage(err: unknown, fallback: string): string {
+  const message = err instanceof Error ? err.message : err;
+  return typeof message === "string" && message.trim() ? message : fallback;
+}
+
+/** True if a save was refused because the note changed on disk in the meantime. */
+export function isConflict(err: unknown): boolean {
+  return errorMessage(err, "").startsWith("KONFLIKT");
+}
+
+async function httpError(res: Response): Promise<Error> {
+  const text = await res.text();
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (typeof parsed.error === "string") return new Error(parsed.error);
+  } catch {
+    // not JSON
+  }
+  return new Error(text || `HTTP ${res.status}`);
+}
+
 async function httpGet<T>(url: string): Promise<T> {
   const res = await fetch(url, { headers: authHeaders() });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw await httpError(res);
   return (await res.json()) as T;
 }
 
@@ -59,10 +78,7 @@ async function httpPost<T>(url: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw await httpError(res);
   return (await res.json()) as T;
 }
 
@@ -90,11 +106,22 @@ export const vaultApi = {
   async saveMarkdownDocument(
     relPath: string,
     markdown: string,
+    expectedHash?: string,
+  ): Promise<DocumentWithBlocks> {
+    const payload = { relPath, markdown, expectedHash: expectedHash ?? null };
+    if (isTauriRuntime()) return invoke("save_document", payload);
+    return httpPost("/api/document/save-markdown", payload);
+  },
+
+  /** Creates a note under a free file name and never overwrites an existing one. */
+  async createUniqueDocument(
+    relPath: string,
+    markdown: string,
   ): Promise<DocumentWithBlocks> {
     if (isTauriRuntime()) {
-      return invoke("save_document", { relPath, markdown });
+      return invoke("create_unique_document", { relPath, markdown });
     }
-    return httpPost("/api/document/save-markdown", { relPath, markdown });
+    return httpPost("/api/document/create-unique", { relPath, markdown });
   },
 
   async saveDocumentBlocks(

@@ -70,10 +70,23 @@ fn save_document(
     state: State<'_, AppState>,
     rel_path: String,
     markdown: String,
+    expected_hash: Option<String>,
 ) -> Result<DocumentWithBlocks, String> {
     let mut engine = state.engine.lock().map_err(map_err)?;
     engine
-        .save_markdown_document(&rel_path, &markdown)
+        .save_markdown_checked(&rel_path, &markdown, expected_hash.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn create_unique_document(
+    state: State<'_, AppState>,
+    rel_path: String,
+    markdown: String,
+) -> Result<DocumentWithBlocks, String> {
+    let mut engine = state.engine.lock().map_err(map_err)?;
+    engine
+        .create_unique_document(&rel_path, &markdown)
         .map_err(map_err)
 }
 
@@ -455,6 +468,7 @@ pub fn run() {
             save_document,
             save_document_blocks,
             create_document,
+            create_unique_document,
             delete_document,
             rename_document,
             materialize_block_id,

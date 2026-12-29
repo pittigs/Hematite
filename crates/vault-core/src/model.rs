@@ -436,6 +436,9 @@ pub struct IndexStats {
     pub total_blocks: usize,
     pub total_links: usize,
     pub total_tasks: usize,
+    /// Notes that could not be read (e.g. not UTF-8) and are therefore missing from the index.
+    #[serde(default)]
+    pub unreadable_files: Vec<String>,
     pub elapsed_ms: f64,
 }
 
@@ -454,6 +457,8 @@ pub struct VaultOverview {
     pub sync_status: SyncStatus,
     pub revision: u64,
     pub trash_count: usize,
+    #[serde(default)]
+    pub unreadable_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -23,7 +23,7 @@ pub fn list_canvas_files(vault_path: &Path) -> Result<Vec<String>> {
             !(e.depth() > 0 && (name.starts_with('.') || name == "node_modules"))
         })
     {
-        let entry = entry?;
+        let Ok(entry) = entry else { continue };
         if entry.file_type().is_file()
             && entry.path().extension().and_then(|s| s.to_str()) == Some("canvas")
         {
