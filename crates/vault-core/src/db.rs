@@ -1349,7 +1349,8 @@ impl Database {
     }
 
     /// `file_hash` is the hash the file has if nobody changes it outside the app.
-    pub fn save_synced_note(&self, note: &Note, file_hash: &str) -> Result<()> {
+    /// With `retry` the next sync run looks at the note again.
+    pub fn save_synced_note(&self, note: &Note, file_hash: &str, retry: bool) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO synced_notes (doc_path, note_json, file_hash, missing, pending)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1358,7 +1359,7 @@ impl Database {
                 serde_json::to_string(&note.to_local()?)?,
                 file_hash,
                 note.missing,
-                note.pending.is_some() || note.unrelated_since.is_some()
+                retry || note.pending.is_some() || note.unrelated_since.is_some()
             ],
         )?;
         Ok(())

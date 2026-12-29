@@ -37,7 +37,7 @@ impl CrdtSyncEngine {
         let mut own_op_count = 0usize;
         let mut own_last_ts = now_unix();
 
-        if sync_dir.exists() {
+        if sync_dir.is_dir() {
             let prefix = format!("{}_", device_id);
             for entry in fs::read_dir(&sync_dir)? {
                 let entry = entry?;
@@ -72,8 +72,13 @@ impl CrdtSyncEngine {
             device_id: device_id.clone(),
             next_seq: max_seq + 1,
         };
-        engine.ensure_sync_dir(vault_path)?;
-        upsert_device_record(&sync_dir, &device_id, own_last_ts, Some(own_op_count))?;
+        // The vault stays usable while its sync folder is not writable.
+        let registered = engine.ensure_sync_dir(vault_path).and_then(|_| {
+            upsert_device_record(&sync_dir, &device_id, own_last_ts, Some(own_op_count))
+        });
+        if let Err(err) = registered {
+            eprintln!("Sync-Ordner nicht beschreibbar: {err:#}");
+        }
 
         Ok(engine)
     }
@@ -131,7 +136,7 @@ impl CrdtSyncEngine {
         let mut last_sync_ts = 0i64;
         let mut observed_devices: BTreeMap<String, (usize, i64)> = BTreeMap::new();
 
-        if sync_dir.exists() {
+        if sync_dir.is_dir() {
             for entry in fs::read_dir(&sync_dir)? {
                 let entry = entry?;
                 let path = entry.path();

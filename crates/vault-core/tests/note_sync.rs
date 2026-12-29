@@ -238,6 +238,42 @@ fn an_old_text_can_be_restored_by_another_program_on_a_single_device() {
 }
 
 #[test]
+fn a_blocked_sync_folder_does_not_disturb_local_work_and_is_caught_up() {
+    let files = [("a.md", BASE), ("weg.md", "# Weg\n"), ("alt.md", "# Alt\n")];
+    let (mut a, mut b) = (Device::new(&files), Device::new(&files));
+    for (path, text) in [("a.md", "# A\n\neins\n"), ("weg.md", "# Weg\n\nx\n")] {
+        a.save(path, text);
+    }
+    exchange(&mut a, &mut b);
+
+    // A file in place of the folder makes every access fail.
+    let (folder, aside) = (a.vault().join(".sync"), a.dir.path().join("aside"));
+    fs::rename(&folder, &aside).unwrap();
+    fs::write(&folder, "").unwrap();
+    let saved = a
+        .engine
+        .save_markdown_checked("a.md", "# A\n\nzwei\n", None)
+        .unwrap();
+    let hash = saved.document.blake3_hash;
+    a.engine
+        .save_markdown_checked("a.md", "# A\n\ndrei\n", Some(&hash))
+        .unwrap();
+    a.engine.delete_document("weg.md").unwrap();
+    a.engine.rename_document("alt.md", "neu.md").unwrap();
+    a.sync();
+    VaultEngine::open(a.vault(), Some(a.dir.path().join("cache2/index.sqlite"))).unwrap();
+
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&aside, &folder).unwrap();
+    a.sync();
+    exchange(&mut a, &mut b);
+    let names: Vec<String> = b.notes().into_keys().collect();
+    assert_eq!(names, ["a.md", "neu.md"]);
+    assert_eq!(b.read("a.md").unwrap(), "# A\n\ndrei\n");
+    assert_eq!(a.notes(), b.notes());
+}
+
+#[test]
 fn the_same_edit_from_a_third_program_is_not_doubled() {
     let (mut a, mut b) = pair();
     a.save("a.md", "# A\n\neins\n\nzwei\n\ndrei\n");

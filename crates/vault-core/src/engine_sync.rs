@@ -24,13 +24,10 @@ fn file_hash(text: Option<&str>) -> String {
     text.map(content_hash).unwrap_or_default()
 }
 
-/// Publishes the note unless another device already offers the same.
-fn publish_news(store: &NoteStore, note: &Note, remotes: &[Note], has_news: bool) -> Result<()> {
+/// Whether no other device offers the same yet.
+fn is_news(note: &Note, remotes: &[Note]) -> bool {
     let version = note.version();
-    if has_news || remotes.iter().all(|r| r.version() != version) {
-        store.publish(note)?;
-    }
-    Ok(())
+    remotes.iter().all(|r| r.version() != version)
 }
 
 impl VaultEngine {
@@ -40,6 +37,32 @@ impl VaultEngine {
 
     pub fn set_external_edit_grace(&mut self, seconds: i64) {
         self.external_edit_grace = seconds;
+    }
+
+    /// Stores the note and publishes it if asked to. If publishing fails, the next sync run tries
+    /// again.
+    fn save_note(&self, note: &Note, file_hash: &str, publish: bool) -> Result<()> {
+        let published = if publish {
+            self.note_store().publish(note)
+        } else {
+            Ok(())
+        };
+        self.db
+            .save_synced_note(note, file_hash, published.is_err())?;
+        published
+    }
+
+    /// Runs the note sync without letting its problems get in the way of local work. Returns
+    /// whether files changed.
+    pub(crate) fn sync_notes_if_possible(&mut self) -> bool {
+        match self.sync_notes() {
+            Ok(report) => !report.changed.is_empty(),
+            Err(err) => {
+                eprintln!("Notiz-Sync fehlgeschlagen: {err:#}");
+                // Files may have been written before the error.
+                true
+            }
+        }
     }
 
     /// Loads the sync state of a note whose file contained `text` until now.
@@ -66,15 +89,15 @@ impl VaultEngine {
     ) -> Result<()> {
         let mut note = self.open_note(rel_path, previous.unwrap_or(""))?;
         note.missing = false;
-        if note.pending.is_none() {
+        let is_clear = note.pending.is_none();
+        if is_clear {
             note.edit(text)?;
             note.remember();
-            self.note_store().publish(&note)?;
         } else {
             note.edit_pending(text);
         }
         // With unexplained changes the next sync run compares the file with the other devices.
-        self.db.save_synced_note(&note, &file_hash(Some(text)))
+        self.save_note(&note, &file_hash(Some(text)), is_clear)
     }
 
     pub(crate) fn publish_deletion(
@@ -86,8 +109,7 @@ impl VaultEngine {
         let mut note = self.open_note(rel_path, previous)?;
         note.missing = false;
         note.delete(moved_to)?;
-        self.note_store().publish(&note)?;
-        self.db.save_synced_note(&note, "")
+        self.save_note(&note, "", true)
     }
 
     /// Integrates new versions from other devices and notices changes made outside the app.
@@ -119,7 +141,9 @@ impl VaultEngine {
             }
         }
         if report.versions_scanned > 0 {
-            self.note_store().announce()?;
+            if let Err(err) = self.note_store().announce() {
+                eprintln!("Gerät konnte sich nicht anmelden: {err:#}");
+            }
         }
         let mut ordered: Vec<(bool, String)> = paths
             .into_iter()
@@ -179,8 +203,9 @@ impl VaultEngine {
             report.versions_applied += integrated;
         }
         if note.missing {
-            self.db.save_synced_note(&note, "")?;
-            return store.withdraw(rel_path);
+            let withdrawn = store.withdraw(rel_path);
+            self.db.save_synced_note(&note, "", withdrawn.is_err())?;
+            return withdrawn;
         }
         let mut has_news = false;
         if let Some(text) = &on_disk {
@@ -193,9 +218,9 @@ impl VaultEngine {
                 )?
                 .has_news;
             if note.pending.is_some() {
-                self.db.save_synced_note(&note, &content_hash(text))?;
                 // The others may need the part that is clear to explain their own changes.
-                return publish_news(&store, &note, &remotes, has_news);
+                let publish = has_news || is_news(&note, &remotes);
+                return self.save_note(&note, &content_hash(text), publish);
             }
         }
 
@@ -211,9 +236,8 @@ impl VaultEngine {
         if wanted.is_some() {
             note.remember();
         }
-        self.db
-            .save_synced_note(&note, &file_hash(wanted.as_deref()))?;
-        publish_news(&store, &note, &remotes, has_news)
+        let publish = has_news || is_news(&note, &remotes);
+        self.save_note(&note, &file_hash(wanted.as_deref()), publish)
     }
 
     /// Replaces or removes the file. Returns whether it changed.
