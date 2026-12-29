@@ -8,7 +8,7 @@ Alle relevanten Änderungen an **OxideVault** werden in dieser Datei im Format v
 - **Datenverlust:** Ungespeicherter Text bleibt beim Wechsel von Notiz, Ansicht oder Modus und beim Tippen während des Speicherns erhalten (#1). Externe Änderungen werden erkannt statt überschrieben (#2). Gleiche `^block-id`s oder Frontmatter-`id`s in mehreren Notizen löschen keine Inhalte mehr (#3, #15). Speichern schreibt nur geänderte Blöcke neu, der Rest der Datei bleibt bytegenau erhalten (#4). „Karte → Notiz“ im Canvas überschreibt keine vorhandene Notiz (#5).
 - **Sicherheit:** Suchtreffer werden als Text statt als HTML dargestellt und die Desktop-App hat eine Content-Security-Policy (#6). `vault-cli serve` lehnt Anfragen fremder Webseiten ab; POST-Anfragen brauchen `Content-Type: application/json` (#7).
 - **Editor & Index:** Nicht lesbare Dateien blockieren den Vault nicht mehr und werden angezeigt (#8). Auto-Save entfernt keine leeren Blöcke und verliert den Cursor nicht (#9). Priorität und Datum aus Quick Capture werden erkannt (#10). Umbenennen ändert nur Links auf die betroffene Notiz (#12). Suche mit Satzzeichen (#13), Anzeige defekter Links (#14) und Block-Referenzen (#16) funktionieren zuverlässig.
-- **Sync:** Die Sync-Simulation läuft außerhalb des echten Vaults, jede Installation hat eine eigene Geräte-ID und der Merge erhält Zeilenumbrüche (Teil von #11).
+- **Sync:** Die Sync-Simulation läuft außerhalb des echten Vaults, jede Installation hat eine eigene Geräte-ID und der Merge erhält Zeilenumbrüche. Der Cloud-Sync ist in der App als Demo gekennzeichnet, weil er noch keine Notizinhalte überträgt (Teil von #11).
 
 ## [0.1.0-alpha.1] - 2026-11-23
 

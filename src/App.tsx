@@ -1157,7 +1157,7 @@ export function App() {
               >
                 <span className="flex items-center gap-2">
                   <Cloud className="h-3.5 w-3.5 text-indigo-400" />
-                  CRDT Cloud Sync
+                  Cloud-Sync (Demo)
                 </span>
                 <span className="flex items-center gap-1 text-[10px] text-emerald-400">
                   <ShieldCheck className="h-3 w-3" />
