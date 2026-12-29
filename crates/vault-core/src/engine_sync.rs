@@ -221,7 +221,7 @@ impl VaultEngine {
                 .has_news;
             if note.pending.is_some() {
                 // The others may need the part that is clear to explain their own changes.
-                let publish = has_news || is_news(&note, &remotes);
+                let publish = (has_news || is_news(&note, &remotes)) && !store.is_published(&note);
                 return self.save_note(&note, &content_hash(text), publish);
             }
         }
@@ -243,7 +243,7 @@ impl VaultEngine {
         has_news |= wanted
             .as_ref()
             .is_some_and(|text| !remotes.iter().any(|r| r.knows(&text_hash(text))));
-        let publish = has_news || is_news(&note, &remotes);
+        let publish = (has_news || is_news(&note, &remotes)) && !store.is_published(&note);
         self.save_note(&note, &file_hash(wanted.as_deref()), publish)
     }
 

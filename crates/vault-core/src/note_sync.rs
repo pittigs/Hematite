@@ -41,7 +41,7 @@ fn number_from(parts: &[&[u8]]) -> u64 {
 }
 
 /// A text the file had, and the CRDT version that belongs to it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnownText {
     #[serde(rename = "h")]
     hash: String,
@@ -709,6 +709,14 @@ impl NoteStore {
     pub fn publish(&self, note: &Note) -> Result<()> {
         let json = serde_json::to_string(&note.to_record()?)?;
         crate::fs_utils::atomic_write(&self.own_path(&note.doc_path), json)
+    }
+
+    /// Whether the own file already contains exactly this. Writing it again would wake up the file
+    /// watcher and the cloud client for nothing.
+    pub fn is_published(&self, note: &Note) -> bool {
+        Self::read(&self.own_path(&note.doc_path)).is_ok_and(|own| {
+            own.root == note.root && own.recent == note.recent && own.version() == note.version()
+        })
     }
 
     pub fn withdraw(&self, doc_path: &str) -> Result<()> {

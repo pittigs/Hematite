@@ -274,6 +274,24 @@ fn a_blocked_sync_folder_does_not_disturb_local_work_and_is_caught_up() {
 }
 
 #[test]
+fn waiting_for_an_explanation_does_not_rewrite_the_published_file() {
+    let (mut a, _) = pair();
+    a.save("a.md", "# A\n\neins\n");
+    let published = |device: &Device| {
+        let dir = device.vault().join(device.own_dir());
+        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap();
+        file.metadata().unwrap().modified().unwrap()
+    };
+    let before = published(&a);
+    a.write_externally("a.md", "# A\n\neins extern\n");
+    std::thread::sleep(Duration::from_millis(20));
+    for _ in 0..3 {
+        a.engine.reindex_vault().unwrap();
+    }
+    assert_eq!(published(&a), before);
+}
+
+#[test]
 fn the_same_edit_from_a_third_program_is_not_doubled() {
     let (mut a, mut b) = pair();
     a.save("a.md", "# A\n\neins\n\nzwei\n\ndrei\n");
