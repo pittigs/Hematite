@@ -26,8 +26,12 @@ pub fn merge_texts(base: &str, a: &str, b: &str) -> String {
     let (base, a, b) = (lines(&base), lines(&a), lines(&b));
     let header_end = frontmatter_len(&base);
 
-    let mut out = String::new();
-    for hunk in diff3(&base, &a, &b) {
+    let (mut out, hunks) = if base.is_empty() {
+        (merge_independent(&a, &b), Vec::new())
+    } else {
+        (String::new(), diff3(&base, &a, &b))
+    };
+    for hunk in hunks {
         match hunk {
             Hunk::Agreed(lines) => out.push_str(&lines.concat()),
             Hunk::Conflict { at, base, a, b } => {
@@ -195,12 +199,106 @@ fn merge_conflicting_lines(
         }
         return;
     }
+    push_union(a, b, out);
+}
+
+/// Appends `a` and whatever `b` has in addition.
+fn push_union(a: &[String], b: &[String], out: &mut String) {
     out.push_str(&a.concat());
-    for line in b {
-        if line.trim().is_empty() || !a.contains(line) {
-            out.push_str(line);
+    let units_of_a = units(a);
+    for unit in units(b) {
+        // Lines without words, such as empty ones and rules, may well be repeated.
+        let has_words = unit.iter().any(|l| l.contains(char::is_alphanumeric));
+        if has_words && units_of_a.contains(&unit) {
+            continue;
         }
+        let last_line = out.lines().last().unwrap_or("");
+        if is_table(unit) && last_line.trim_start().starts_with('|') {
+            out.push('\n');
+        }
+        out.push_str(&unit.concat());
     }
+}
+
+/// Splits lines into code blocks, formulas and tables, which only make sense as a whole, and single
+/// other lines.
+fn units(lines: &[String]) -> Vec<&[String]> {
+    let mut units = Vec::new();
+    let mut rest = lines;
+    while let Some(first) = rest.first() {
+        let len = if let Some(fence) = fence_of(first) {
+            let closes = |line: &String| {
+                let line = line.trim();
+                line.starts_with(fence) && line.chars().all(|c| fence.starts_with(c))
+            };
+            rest[1..]
+                .iter()
+                .position(closes)
+                .map_or(rest.len(), |p| p + 2)
+        } else {
+            let rows = rest
+                .iter()
+                .take_while(|l| l.trim_start().starts_with('|'))
+                .count();
+            if is_table(&rest[..rows]) {
+                rows
+            } else {
+                1
+            }
+        };
+        let (unit, others) = rest.split_at(len);
+        units.push(unit);
+        rest = others;
+    }
+    units
+}
+
+/// The characters that open and close a code block or formula.
+fn fence_of(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line == "$$" {
+        return Some(line);
+    }
+    let mark = line.chars().next().filter(|c| "`~".contains(*c))?;
+    let len = line.len() - line.trim_start_matches(mark).len();
+    // A backtick after the opening ones means inline code.
+    let is_fence = len >= 3 && !(mark == '`' && line[len..].contains('`'));
+    is_fence.then(|| &line[..len])
+}
+
+fn is_table(rows: &[String]) -> bool {
+    rows.get(1).is_some_and(|row| {
+        let row = row.trim();
+        row.starts_with('|') && row.contains('-') && row.chars().all(|c| "|-: ".contains(c))
+    })
+}
+
+/// Combines the texts of two notes that have no common origin.
+fn merge_independent(a: &[String], b: &[String]) -> String {
+    let (header_a, body_a) = a.split_at(frontmatter_len(a));
+    let (header_b, body_b) = b.split_at(frontmatter_len(b));
+    let mut out = String::new();
+    if header_a.is_empty() || header_b.is_empty() {
+        out.push_str(&header_a.concat());
+        out.push_str(&header_b.concat());
+    } else {
+        let (closing, entries) = header_a.split_last().expect("not empty");
+        out.push_str(&entries.concat());
+        let keys: Vec<_> = entries.iter().filter_map(|l| frontmatter_key(l)).collect();
+        let mut is_new = false;
+        for line in &header_b[1..header_b.len() - 1] {
+            // Other lines belong to the key above them.
+            if let Some(key) = frontmatter_key(line) {
+                is_new = !keys.contains(&key);
+            }
+            if is_new {
+                out.push_str(line);
+            }
+        }
+        out.push_str(closing);
+    }
+    push_union(body_a, body_b, &mut out);
+    out
 }
 
 fn merge_line(base: &str, a: &str, b: &str, out: &mut String) {
@@ -412,6 +510,46 @@ mod tests {
         );
         let head = |v: &str| format!("---\nk: {v}\n---\ntext\n");
         assert_eq!(merge_texts(&head("1"), &head("2"), &head("3")), head("3"));
+    }
+
+    #[test]
+    fn keeps_blocks_whole_if_both_sides_add_one() {
+        let code = |text: &str| format!("```rust\n{text}\n```\n");
+        let table = |cell: &str| format!("| k |\n|---|\n| {cell} |\n");
+        let base = "vorher\n\n";
+        let add = |text: &str| format!("{base}{text}");
+        for block in [&code as &dyn Fn(&str) -> String, &|t| {
+            format!("$$\n{t}\n$$\n")
+        }] {
+            let (a, b) = (block("a"), block("b"));
+            let merged = merge_texts(base, &add(&a), &add(&b));
+            assert_eq!(merged, add(&format!("{a}{b}")));
+            let once = merge_texts(base, &add(&a), &add(&format!("{a}{b}")));
+            assert_eq!(once, add(&format!("{a}{b}")));
+        }
+        assert_eq!(
+            merge_texts(base, &add(&table("a")), &add(&table("b"))),
+            add(&format!("{}\n{}", table("a"), table("b")))
+        );
+        // Rows added to the same table stay in it.
+        let old = table("x");
+        assert_eq!(
+            merge_texts(&old, &format!("{old}| a |\n"), &format!("{old}| b |\n")),
+            format!("{old}| a |\n| b |\n")
+        );
+    }
+
+    #[test]
+    fn combines_headers_of_independent_notes() {
+        let merged = merge_texts(
+            "",
+            "---\ntags:\n  - x\n---\n# T\n\nvon A\n",
+            "---\ntags:\n  - y\nstatus: neu\n---\n# T\n\nvon B\n",
+        );
+        let expected = "---\ntags:\n  - x\nstatus: neu\n---\n# T\n\nvon A\n\nvon B\n";
+        assert_eq!(merged, expected);
+        let merged = merge_texts("", "von A\n", "---\nk: 1\n---\nvon B\n");
+        assert_eq!(merged, "---\nk: 1\n---\nvon A\nvon B\n");
     }
 
     #[test]
